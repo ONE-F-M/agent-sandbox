@@ -657,7 +657,7 @@ def _validate_prepare_site(target_app, payload):
     roles, password = payload.get("roles"), payload.get("password")
     error = (
         _check_run_id(payload.get("run_id")) or _check_branch(payload.get("base_branch"))
-        or _check_pr_number(payload.get("pr_number")) or _check_app(target_app)
+        or (payload.get("pr_number") is not None and _check_pr_number(payload["pr_number"])) or _check_app(target_app)
     )
     if error:
         return error
@@ -670,7 +670,8 @@ def _validate_prepare_site(target_app, payload):
 
 def prepare_site(target_app, payload):
     """AC1: base branch checked out, site migrated, ERPNext setup marked complete with one default Company,
-    one test user per role plus one with none, mute_emails on, then a mysqldump of the site DB under SNAPSHOT_DIR. Returns a result dict; never contains the password."""
+    one test user per role plus one with none, mute_emails on, then a mysqldump of the site DB under SNAPSHOT_DIR. Returns a result dict; never contains the password.
+    pr_number is left out, and serve set, by a run that only looks at pages on the base branch."""
     if isinstance(payload.get("roles"), str):  # a Processa text field: one role per line or comma-separated
         payload = {**payload, "roles": [r.strip() for r in re.split(r"[,\n]", payload["roles"]) if r.strip()]}
     error = _validate_prepare_site(target_app, payload)
@@ -727,7 +728,8 @@ def prepare_site(target_app, payload):
     os.replace(part, sql_path)  # only this run's own file name is ever replaced
     size = os.path.getsize(sql_path)
     with open(marker_path, "w") as fh:
-        json.dump({"run_id": run_id, "base_branch": base_branch, "base_sha": base_sha, "pr_number": int(payload["pr_number"]),
+        json.dump({"run_id": run_id, "base_branch": base_branch, "base_sha": base_sha,
+                   "pr_number": int(payload["pr_number"]) if payload.get("pr_number") is not None else None,
                    "target_app": target_app, "snapshot": sql_path,
                    "users": [{"email": u["email"], "role": u["role"]} for u in created]}, fh)
     # The spec steps log in as these users. The file is for this container only, owner-read, and never logged or returned.
@@ -738,6 +740,11 @@ def prepare_site(target_app, payload):
     if roles_missing:  # no user was made for these: tell the agent so it tests without them instead of retrying the whole step
         result["roles_missing"] = roles_missing
         result["note"] = "These roles do not exist on this site, so no user has them: " + ", ".join(roles_missing)
+    if str(payload.get("serve") or "").strip().lower() in ("1", "true", "yes"):  # no pull request follows: pages are looked at on the base
+        _pids, error = _start_services()
+        if error:
+            return _failed("start_services", error)
+        result["serving"] = True
     return result
 
 
@@ -1145,7 +1152,8 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
     if (!login.ok()) throw new Error('login failed: ' + login.status());
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
-    await page.goto(process.env.SNAP_URL);
+    const response = await page.goto(process.env.SNAP_URL);
+    if (response && response.status() >= 400) throw new Error(`the page answered ${response.status()}`);
     // The desk draws a page in steps (header first, then the form after its document loads), so no single selector or
     // request count says it is done. Let the network settle, then sample the page every half second until it has not changed
     // for two seconds (at most 15 s). Each wait is best effort: a page that never settles is still snapshotted as it is.
@@ -1158,6 +1166,38 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
       await page.waitForTimeout(500);
     }
     const snapshot = await page.locator('body').ariaSnapshot();
+    // A manual's screenshot: a box round the element the step names and the step's number beside it, drawn on the page itself.
+    const selector = process.env.SNAP_SELECTOR, callout = process.env.SNAP_CALLOUT;
+    let box = null;
+    if (selector) {
+      const target = page.locator(selector).first();
+      try {
+        await target.waitFor({ state: 'visible', timeout: 5000 });
+        await target.scrollIntoViewIfNeeded();
+        box = await target.boundingBox();
+      } catch (e) {
+        box = null;
+      }
+      if (!box) {
+        process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ element_missing: selector }));
+        return;
+      }
+    }
+    if (box || callout) {
+      await page.evaluate(([b, n]) => {
+        const mark = (css, text) => {
+          const el = document.createElement('div');
+          el.style.cssText = `position:fixed;z-index:2147483647;pointer-events:none;box-sizing:border-box;${css}`;
+          el.textContent = text || '';
+          document.body.appendChild(el);
+        };
+        if (b) mark(`left:${b.x - 4}px;top:${b.y - 4}px;width:${b.width + 8}px;height:${b.height + 8}px;border:3px solid #e03131;border-radius:6px;`);
+        if (n) {
+          const left = b ? Math.max(4, b.x - 20) : 12, top = b ? Math.max(4, b.y - 20) : 12;
+          mark(`left:${left}px;top:${top}px;width:30px;height:30px;border-radius:50%;background:#e03131;color:#fff;font:700 15px/30px sans-serif;text-align:center;box-shadow:0 0 0 2px #fff;`, n);
+        }
+      }, [box, callout]);
+    }
     const shot = await page.screenshot({ type: 'jpeg', quality: 60 });
     process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ snapshot: snapshot.slice(0, 200000), screenshot_base64: shot.toString('base64') }));
   } finally { await browser.close(); }
@@ -1492,8 +1532,12 @@ def run_specs_on_base(target_app, args):
 
 
 def browser_snapshot(target_app, args):
-    """AC5: the accessibility snapshot and a screenshot of a page, as a role's test user, within 60 seconds."""
+    """AC5: the accessibility snapshot and a screenshot of a page, as a role's test user, within 60 seconds.
+    With selector, that element is boxed in the screenshot, and callout is the number drawn beside it."""
     run_id, url, role = args.get("run_id"), args.get("url"), args.get("role")
+    selector, callout = args.get("selector") or "", str(args.get("callout") or "")
+    if not isinstance(selector, str) or len(selector) > 300 or not re.fullmatch(r"[0-9]{0,3}", callout):
+        return {"error": "selector must be text of at most 300 characters and callout a number of at most 3 digits."}
     error = _check_run_id(run_id)
     if error:
         return {"error": error}
@@ -1511,12 +1555,16 @@ def browser_snapshot(target_app, args):
     with open(script_path, "w") as fh:
         fh.write(_SNAPSHOT_SCRIPT)
     env = _spec_env(run_id, os.path.dirname(script_path))
-    env.update({"SNAP_USER": user, "SNAP_PASSWORD": env["TEST_PASSWORD"], "SNAP_URL": url})
+    env.update({"SNAP_USER": user, "SNAP_PASSWORD": env["TEST_PASSWORD"], "SNAP_URL": url, "SNAP_SELECTOR": selector,
+                "SNAP_CALLOUT": callout})
     run = _exec(["node", script_path], env=env, cwd=os.path.dirname(script_path), timeout=SNAPSHOT_TIMEOUT_SECONDS)
     line = next((l for l in (run.stdout or "").splitlines() if l.startswith("SNAPSHOT_JSON=")), None) if run.returncode == 0 else None
     if not line:
         return {"error": f"the page could not be captured (exit {run.returncode}): {_tail(run, env['TEST_PASSWORD'])}"}
-    return {"url": url, "role": role, **json.loads(line[len("SNAPSHOT_JSON="):])}
+    answer = json.loads(line[len("SNAPSHOT_JSON="):])
+    if answer.get("element_missing"):
+        return {"error": f"element not found on {url}: {selector}"}
+    return {"url": url, "role": role, **answer}
 
 
 def trigger_job(target_app, args):

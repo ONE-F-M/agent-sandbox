@@ -391,7 +391,8 @@ class TestingAgentCase(SessionCase):
             self.restored = stdin.read()
             return done()
         if args[0] == "node":
-            return done("noise\nSNAPSHOT_JSON=" + json.dumps({"snapshot": "- heading 'Home'", "screenshot_base64": "abc"}))
+            answer = getattr(self, "node_answer", {"snapshot": "- heading 'Home'", "screenshot_base64": "abc"})
+            return done("noise\nSNAPSHOT_JSON=" + json.dumps(answer))
         if args[0].endswith("python") and "JOB_METHOD" in (env or {}):
             ok = env["JOB_METHOD"] in self.scheduled
             return done("JOB_JSON=" + json.dumps({"ran": True} if ok else {"refused": True}))
@@ -452,6 +453,19 @@ class TestPrepareSite(TestingAgentCase):
         self.assertEqual(result["roles_missing"], ["HR Manager"])
         self.assertIn("HR Manager", result["note"])
         self.assertEqual([u["role"] for u in result["users"]], ["Sales User", None])
+
+    def test_a_run_with_no_pull_request_is_prepared_and_its_site_is_served(self):
+        self.pinged[:] = [False, True]
+        status, result = self.prepare(pr_number=None, serve="true")
+        self.assertEqual((status, result["status"], result["serving"]), ("ok", "prepared", True))
+        self.assertEqual([a[:4] for a, _ in self.popen][0], ["bench", "--site", "sandbox", "serve"])
+        with open(os.path.join(self.snapshots, "run-1.json")) as fh:
+            self.assertIsNone(json.load(fh)["pr_number"])
+
+    def test_a_run_for_a_pull_request_is_not_served_until_its_head_is_checked_out(self):
+        _status, result = self.prepare()
+        self.assertNotIn("serving", result)
+        self.assertEqual(self.popen, [])
 
     def test_with_every_role_present_nothing_is_reported_missing(self):
         _status, result = self.prepare()
@@ -959,6 +973,27 @@ class TestSpecs(TestingAgentCase):
         self.assertEqual((env["SNAP_USER"], env["SNAP_URL"], env["SNAP_PASSWORD"]), ("sales-user.run-1@sandbox.test", "/app/home", PASSWORD))
         self.assertNotIn(PASSWORD, " ".join(args))
         self.assertEqual(self.timeouts["node"], 60)
+
+    def test_browser_snapshot_boxes_the_named_element_and_numbers_it(self):
+        srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Save", "callout": 3})
+        args, env = self.argv("node")[0], next(e for a, e in self.calls if a[0] == "node")
+        self.assertEqual((env["SNAP_SELECTOR"], env["SNAP_CALLOUT"]), ("text=Save", "3"))
+        self.assertNotIn("text=Save", " ".join(args))
+        script = srv._SNAPSHOT_SCRIPT
+        # the box and the number are drawn before the picture is taken, and a missing element ends the capture without one
+        self.assertLess(script.index("border:3px solid"), script.index("page.screenshot("))
+        self.assertLess(script.index("element_missing"), script.index("page.screenshot("))
+
+    def test_browser_snapshot_reports_an_element_that_is_not_on_the_page(self):
+        self.node_answer = {"element_missing": "text=Nope"}
+        result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Nope"})
+        self.assertEqual(result, {"error": "element not found on /app/home: text=Nope"})
+
+    def test_browser_snapshot_refuses_a_selector_or_callout_it_cannot_use(self):
+        for over in ({"selector": "x" * 301}, {"selector": 5}, {"callout": "1; rm"}, {"callout": 1000}):
+            result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", **over})
+            self.assertIn("selector must be", result["error"], over)
+        self.assertEqual(self.argv("node"), [])
 
     def test_the_snapshot_script_waits_until_the_page_stops_changing_and_stays_inside_the_time_limit(self):
         # The page header appears at once and the form later, so neither ajax_count nor a header selector can say it is drawn.
