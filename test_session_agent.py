@@ -322,6 +322,7 @@ class TestingAgentCase(SessionCase):
         self.timeouts, self.report, self.npx_rc, self.restored, self.scheduled = {}, None, 0, None, {"processa.tasks.daily"}
         self.gh_rc, self.gh_out = 0, "https://github.com/ONE-F-M/processa/pull/5#issuecomment-99\n"
         self.yarn_check_rc, self.yarn_install_rc, self.vite_rc, self.npx_out = 1, 0, 0, ""
+        self.spa_broken = set()  # "install" and/or "build": the app's own Vue build steps that fail
         self.dist_text = "const api = 'http://127.0.0.1:8000'; const route = '/home';\n"
         self.pinged, self.stopped, self.popen = [False, True], [], []
         self.session, self.client = self._session()
@@ -369,6 +370,10 @@ class TestingAgentCase(SessionCase):
         if args[0] == "yarn":
             if args[1] == "check":
                 return done("", self.yarn_check_rc)
+            if args[1] == "install" and "--frozen-lockfile" in args:  # the app's own frontend folder, not the mobile app
+                return done("", 1 if "install" in self.spa_broken else 0, "frozen install failed" if "install" in self.spa_broken else "")
+            if args[1] == "build:spa":
+                return done("", 1 if "build" in self.spa_broken else 0, "spa build failed" if "build" in self.spa_broken else "")
             if args[1] == "install":
                 with open(os.path.join(cwd, "yarn.lock"), "a") as fh:
                     fh.write("changed by yarn install\n")
@@ -467,7 +472,8 @@ class TestPrepareSite(TestingAgentCase):
         self.assertEqual([u["role"] for u in result["users"]], ["Sales User", "HR Manager", None])
         self.assertEqual(len({u["email"] for u in result["users"]}), 3)
         order = [a[0] for a, _ in self.calls if a[0] != "git"]
-        self.assertEqual(order, ["bench", f"{self.bench}/env/bin/python", "bench", "mysqldump"])
+        # migrate, the app's Vue install and build, the users script, mute_emails, the dump
+        self.assertEqual(order, ["bench", "yarn", "yarn", f"{self.bench}/env/bin/python", "bench", "mysqldump"])
 
     def test_one_password_from_the_payload_is_used_for_every_user_and_never_leaks(self):
         _status, result = self.prepare()
@@ -610,6 +616,27 @@ class TestPrepareSite(TestingAgentCase):
             _status, result = self.prepare()
         self.assertEqual((result["step"], result["error"]), ("checkout_base", "git fetch failed"))
 
+    def test_the_base_gets_its_vue_app_built_after_migrate_so_a_test_has_a_page_to_open(self):
+        _status, result = self.prepare()
+        self.assertEqual(result["status"], "prepared")
+        order = [a[0] + " " + a[1] for a, _ in self.calls if a == ["yarn", "install", "--frozen-lockfile"] or a[:2] == ["yarn", "build:spa"]
+                 or a[:4] == ["bench", "--site", "sandbox", "migrate"] or a[:3] == ["bench", "--site", "sandbox"] and a[3] == "migrate"]
+        self.assertEqual(order[-2:], ["yarn install", "yarn build:spa"])
+        migrate_at = next(i for i, (a, _) in enumerate(self.calls) if a[:4] == ["bench", "--site", "sandbox", "migrate"])
+        build_at = next(i for i, (a, _) in enumerate(self.calls) if a[:2] == ["yarn", "build:spa"])
+        self.assertLess(migrate_at, build_at)
+
+    def test_a_failing_vue_build_fails_the_prepare_before_any_user_or_snapshot_exists(self):
+        self.spa_broken = {"build"}
+        _status, result = self.prepare()
+        self.assertEqual((result["status"], result["step"]), ("failed", "build"))
+        self.assertEqual(self.argv("mysqldump"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.snapshots, "run-1.sql")))
+
+    def test_an_app_without_a_vue_app_builds_nothing_extra(self):
+        self.assertIsNone(srv._build_spa("one_fm"))
+        self.assertEqual(self.argv("yarn"), [])
+
     def test_a_missing_base_branch_fails_at_checkout(self):
         _status, result = self.prepare(base_branch="nope")
         self.assertEqual((result["status"], result["step"]), ("failed", "checkout_base"))
@@ -657,6 +684,28 @@ class TestCheckoutPrHead(TestingAgentCase):
             self._repoint_pr(path, "x\n")
             self.assertFalse(self.checkout()[1]["built_assets"], path)
             self.assertEqual(self.argv("bench", "build"), [], path)
+
+    def test_a_frontend_change_also_builds_the_apps_vue_app_after_bench_build_and_a_backend_one_does_not(self):
+        self.checkout()
+        self.assertEqual(self.argv("yarn", "build:spa"), [])
+        self.calls.clear()
+        self.pinged[:] = [False, True]
+        self._repoint_pr("frontend/src/App.vue", "x\n")
+        self.checkout()
+        names = [a[0] + " " + a[1] for a, _ in self.calls if a[0] in ("bench", "yarn") and a[1] in ("build", "install", "build:spa")]
+        self.assertEqual(names, ["bench build", "yarn install", "yarn build:spa"])
+        self.assertEqual(self.argv("yarn", "install"), [["yarn", "install", "--frozen-lockfile"]])  # yarn.lock is never rewritten
+
+    def test_a_failing_vue_build_or_install_stops_before_migrate_and_names_the_step(self):
+        self._repoint_pr("frontend/src/App.vue", "x\n")
+        for broken, step in (("install", "install"), ("build", "build")):
+            self.spa_broken = {broken}
+            self.calls.clear()
+            self.pinged[:] = [False, True]
+            _status, result = self.checkout()
+            self.assertEqual((result["status"], result["step"], result["pr_head_sha"]), ("failed", step, self.pr_sha), broken)
+            self.assertEqual(self.argv("bench", "--site", "sandbox", "migrate"), [], broken)
+            self.assertEqual(self.popen, [], broken)
 
     def test_a_failing_build_stops_before_migrate(self):
         self._repoint_pr("frontend/src/App.vue", "x\n")
