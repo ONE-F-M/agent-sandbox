@@ -7,6 +7,7 @@ import hmac
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1006,9 +1007,47 @@ class TestSpecs(TestingAgentCase):
         # login + goto, up to 8 s of network, up to 15 s of settling and the screenshot must fit in the command's limit
         self.assertLessEqual(8 + 15 + 20, srv.SNAPSHOT_TIMEOUT_SECONDS)
 
+    def test_browser_snapshot_opens_a_public_https_page_signed_out_with_no_prepared_site(self):
+        public = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patch.object(srv.socket, "getaddrinfo", return_value=public), patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}):
+            result = srv.browser_snapshot("processa", {"run_id": "never", "url": "https://docs.example.com/guide", "selector": "h1", "callout": 2})
+        self.assertEqual((result["url"], result["screenshot_base64"]), ("https://docs.example.com/guide", "abc"))
+        env = next(e for a, e in self.calls if a[0] == "node")
+        self.assertEqual((env["SNAP_URL"], env["SNAP_USER"], env["SPEC_BASE_URL"], env["SNAP_CALLOUT"]), ("https://docs.example.com/guide", "", "", "2"))
+        # signed out, and with none of the container's secrets
+        self.assertIn("if (process.env.SNAP_USER)", srv._SNAPSHOT_SCRIPT)
+        self.assertNotIn("GITHUB_TOKEN", env)
+
+    def test_a_public_page_can_only_reach_https_addresses_that_are_not_internal(self):
+        script = srv._SNAPSHOT_SCRIPT
+        internal = re.compile(re.search(r"const internal = /(.+)/;", script).group(1))
+        for host in ("localhost", "127.0.0.1", "10.1.2.3", "192.168.0.4", "172.16.0.1", "172.31.255.1", "169.254.169.254",
+                     "0.0.0.0", "[::1]", "metadata.google.internal", "db.internal"):
+            self.assertTrue(internal.search(host), host)
+        for host in ("docs.frappe.io", "172.32.0.1", "example.com", "internal.example.com"):
+            self.assertFalse(internal.search(host), host)
+        # only https is let through, redirect hops are checked too, and a refused address fails the capture before the picture
+        self.assertIn("target.protocol === 'https:' && !internal.test(target.hostname)", script)
+        self.assertIn("context.on('request'", script)
+        self.assertIn("serviceWorkers: 'block'", script)
+        self.assertLess(script.index("if (refused) throw"), script.index("page.screenshot("))
+
+    def test_browser_snapshot_refuses_an_https_page_on_a_private_or_unknown_address(self):
+        for address in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.9"):
+            with patch.object(srv.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (address, 443))]):
+                result = srv.browser_snapshot("processa", {"run_id": "never", "url": "https://inside.example.com/x"})
+            self.assertEqual(result, {"error": "an https url must be a page on a public address."}, address)
+        with patch.object(srv.socket, "getaddrinfo", side_effect=OSError("no such host")):
+            self.assertIn("public address", srv.browser_snapshot("processa", {"run_id": "never", "url": "https://nowhere.example/x"})["error"])
+        with patch.object(srv.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            result = srv.browser_snapshot("processa", {"run_id": "never", "url": "https://vault.corp\\@docs.example.com/"})
+        self.assertIn("public address", result["error"])
+        self.assertEqual(self.argv("node"), [])
+
     def test_browser_snapshot_refuses_other_hosts_unknown_roles_and_an_unprepared_run(self):
-        for url in ("https://evil.example/x", "//evil.example/x", "http://127.0.0.1:8001/x", "javascript:alert(1)", "app/home", None):
-            self.assertIn("error", srv.browser_snapshot("processa", {"run_id": "run-1", "url": url, "role": "Sales User"}), url)
+        with patch.object(srv.socket, "getaddrinfo", side_effect=OSError("no such host")):
+            for url in ("https://evil.example/x", "//evil.example/x", "http://127.0.0.1:8001/x", "javascript:alert(1)", "app/home", None):
+                self.assertIn("error", srv.browser_snapshot("processa", {"run_id": "run-1", "url": url, "role": "Sales User"}), url)
         self.assertIn("http://127.0.0.1:8000/app/x", srv.browser_snapshot("processa", {"run_id": "run-1", "url": "http://127.0.0.1:8000/app/x", "role": "HR Manager"}).get("url", ""))
         self.assertIn("no test user", srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app", "role": "Ghost"})["error"])
         self.assertIn("prepare the site first", srv.browser_snapshot("processa", {"run_id": "never", "url": "/app", "role": "Sales User"})["error"])

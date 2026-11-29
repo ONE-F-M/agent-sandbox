@@ -41,11 +41,13 @@ import contextlib
 import difflib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -1034,6 +1036,7 @@ SPEC_FILE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.spec\.(?:js|mjs|ts)\
 SPEC_MAX_BYTES = 100_000
 SPEC_TIMEOUT_SECONDS = 1800
 SNAPSHOT_TIMEOUT_SECONDS = 60
+_PUBLIC_SNAPSHOT_ENV = ("PATH", "HOME", "NODE_PATH", "LANG", "TMPDIR")
 _RESULT_MAX_CHARS = 900_000  # a command result is capped at 1 MB
 _NOT_PREPARED = "prepare the site first: run prepare_site, then checkout_pr_head, for this run"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -1147,9 +1150,23 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
   const base = process.env.SPEC_BASE_URL;
   const browser = await chromium.launch({ args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   try {
-    const context = await browser.newContext({ baseURL: base, viewport: { width: 1280, height: 720 } });
-    const login = await context.request.post(base + '/api/method/login', { form: { usr: process.env.SNAP_USER, pwd: process.env.SNAP_PASSWORD } });
-    if (!login.ok()) throw new Error('login failed: ' + login.status());
+    const context = await browser.newContext({ baseURL: base || undefined, viewport: { width: 1280, height: 720 }, serviceWorkers: 'block' });
+    let refused = '';
+    if (process.env.SNAP_USER) {
+      const login = await context.request.post(base + '/api/method/login', { form: { usr: process.env.SNAP_USER, pwd: process.env.SNAP_PASSWORD } });
+      if (!login.ok()) throw new Error('login failed: ' + login.status());
+    } else {
+      // A public page may only reach https addresses that are not this container, the private network or the metadata server.
+      // ponytail: names are matched as written; https makes a public name pointed at a private address fail its certificate. A filtering proxy would close it fully.
+      const internal = /^(localhost|127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|169\\.254\\.|0\\.|\\[|metadata\\.)|\\.internal$/;
+      const allowed = (address) => {
+        const target = new URL(address);
+        return /^(data|blob|about):$/.test(target.protocol) || (target.protocol === 'https:' && !internal.test(target.hostname));
+      };
+      await context.route('**/*', (route) => (allowed(route.request().url()) ? route.continue() : route.abort()));
+      // Redirect hops skip the route handler, so every request is also checked here and a refused one fails the capture.
+      context.on('request', (request) => { if (!allowed(request.url())) refused = request.url(); });
+    }
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
     const response = await page.goto(process.env.SNAP_URL);
@@ -1198,6 +1215,7 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
         }
       }, [box, callout]);
     }
+    if (refused) throw new Error(`the page reached an address that is not allowed: ${refused.slice(0, 200)}`);
     const shot = await page.screenshot({ type: 'jpeg', quality: 60 });
     process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ snapshot: snapshot.slice(0, 200000), screenshot_base64: shot.toString('base64') }));
   } finally { await browser.close(); }
@@ -1533,7 +1551,8 @@ def run_specs_on_base(target_app, args):
 
 def browser_snapshot(target_app, args):
     """AC5: the accessibility snapshot and a screenshot of a page, as a role's test user, within 60 seconds.
-    With selector, that element is boxed in the screenshot, and callout is the number drawn beside it."""
+    With selector, that element is boxed in the screenshot, and callout is the number drawn beside it.
+    An https url is a public page: it is opened signed out, and needs no prepared site and no role."""
     run_id, url, role = args.get("run_id"), args.get("url"), args.get("role")
     selector, callout = args.get("selector") or "", str(args.get("callout") or "")
     if not isinstance(selector, str) or len(selector) > 300 or not re.fullmatch(r"[0-9]{0,3}", callout):
@@ -1541,22 +1560,30 @@ def browser_snapshot(target_app, args):
     error = _check_run_id(run_id)
     if error:
         return {"error": error}
-    marker = _load_prepared(run_id)
-    if not marker or not _ping():
-        return {"error": _NOT_PREPARED}
-    base = f"http://127.0.0.1:{SERVE_PORT}"
-    if not isinstance(url, str) or not (url.startswith("/") and not url.startswith("//") or url.startswith(base + "/")):
-        return {"error": f"url must be a path on the test site (starting with /) or start with {base}/."}
-    user = next((u["email"] for u in marker.get("users", []) if u.get("role") == role), None)
-    if not user:
-        return {"error": f"role {role!r} has no test user for this run."}
     script_path = os.path.join(_spec_run_dir(run_id), "_snapshot.js")
+    if isinstance(url, str) and url.startswith("https://"):
+        # A backslash is read as a slash by the browser and not by urlsplit, so the two would check different hosts.
+        if "\\" in url or not _is_public_host(urllib.parse.urlsplit(url).hostname):
+            return {"error": "an https url must be a page on a public address."}
+        # An outside page gets none of the container's secrets: only what node and the browser need to start.
+        env = {k: v for k, v in os.environ.items() if k in _PUBLIC_SNAPSHOT_ENV or k.startswith("PLAYWRIGHT_")}
+        env.update({"SPEC_BASE_URL": "", "SNAP_USER": "", "SNAP_PASSWORD": "", "TEST_PASSWORD": ""})
+    else:
+        marker = _load_prepared(run_id)
+        if not marker or not _ping():
+            return {"error": _NOT_PREPARED}
+        base = f"http://127.0.0.1:{SERVE_PORT}"
+        if not isinstance(url, str) or not (url.startswith("/") and not url.startswith("//") or url.startswith(base + "/")):
+            return {"error": f"url must be a path on the test site (starting with /), start with {base}/, or be a public https page."}
+        user = next((u["email"] for u in marker.get("users", []) if u.get("role") == role), None)
+        if not user:
+            return {"error": f"role {role!r} has no test user for this run."}
+        env = _spec_env(run_id, os.path.dirname(script_path))
+        env.update({"SNAP_USER": user, "SNAP_PASSWORD": env["TEST_PASSWORD"]})
     os.makedirs(os.path.dirname(script_path), exist_ok=True)
     with open(script_path, "w") as fh:
         fh.write(_SNAPSHOT_SCRIPT)
-    env = _spec_env(run_id, os.path.dirname(script_path))
-    env.update({"SNAP_USER": user, "SNAP_PASSWORD": env["TEST_PASSWORD"], "SNAP_URL": url, "SNAP_SELECTOR": selector,
-                "SNAP_CALLOUT": callout})
+    env.update({"SNAP_URL": url, "SNAP_SELECTOR": selector, "SNAP_CALLOUT": callout})
     run = _exec(["node", script_path], env=env, cwd=os.path.dirname(script_path), timeout=SNAPSHOT_TIMEOUT_SECONDS)
     line = next((l for l in (run.stdout or "").splitlines() if l.startswith("SNAPSHOT_JSON=")), None) if run.returncode == 0 else None
     if not line:
@@ -1565,6 +1592,15 @@ def browser_snapshot(target_app, args):
     if answer.get("element_missing"):
         return {"error": f"element not found on {url}: {selector}"}
     return {"url": url, "role": role, **answer}
+
+
+def _is_public_host(host):
+    """True when the name resolves, and only to addresses on the public internet."""
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, 443)}
+    except (OSError, UnicodeError):
+        return False
+    return all(ipaddress.ip_address(address).is_global for address in addresses)
 
 
 def trigger_job(target_app, args):
