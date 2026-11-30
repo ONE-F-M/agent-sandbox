@@ -14,6 +14,7 @@ import json
 import os
 import shlex
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +35,10 @@ CALL_BACKOFF_MAX_SECONDS = 15
 # sessions got one at the same moment and each exited at once. A real refusal still ends the session, after the same wait.
 RETRY_CLIENT_CODES = frozenset({403, 404, 408, 425, 429})
 BODY_LOG_CHARS = 200
+# The agent polls only between commands, and Processa marks a session lost after 300 seconds of silence. A migration or a frontend build
+# can run longer than that (a Processa prepare_site was cut off at 416 s on 30 Nov), so while a command runs a thread tells Processa the
+# session is alive this often, well inside the limit.
+HEARTBEAT_SECONDS = 60
 
 
 def _body_start(error):
@@ -54,14 +59,14 @@ class Processa:
         self.session_id = session_id
         self.key = ""
 
-    def call(self, endpoint, body):
+    def call(self, endpoint, body, tries=CALL_TRIES):
         raw = json.dumps({"session": self.session_id, "ts": time.time(), **body}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["X-Signature"] = hmac.new(self.key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
         request = urllib.request.Request(f"{self.base_url}{API}.{endpoint}", data=raw, headers=headers, method="POST")
         last = None
-        for attempt in range(CALL_TRIES):
+        for attempt in range(tries):
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
                     data = json.loads(response.read() or b"{}")
@@ -76,6 +81,37 @@ class Processa:
                 last = exc
             time.sleep(min(0.5 * 2**attempt, CALL_BACKOFF_MAX_SECONDS))
         raise last
+
+
+class Heartbeat:
+    """Tells Processa the session is alive every HEARTBEAT_SECONDS for as long as the with-block runs.
+
+    Best effort and one try per beat: a failed beat is not retried (the next one is a minute away) and never stops the command. The first
+    failure is printed, so a Processa without the heartbeat route (it answers 404) shows up in the logs instead of passing unseen."""
+
+    def __init__(self, client):
+        self.client = client
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._beat, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.stop.set()
+        self.thread.join(timeout=2)  # a beat still on the wire is a daemon thread: it never holds the agent up
+        return False
+
+    def _beat(self):
+        failed = False
+        while not self.stop.wait(HEARTBEAT_SECONDS):
+            try:
+                self.client.call("heartbeat", {}, tries=1)
+            except Exception as exc:  # noqa: BLE001 - nothing a beat does may end the command it protects
+                if not failed:
+                    print(f"[session_agent] heartbeat failed: {exc}", flush=True)
+                    failed = True
 
 
 def check_processa_url(url):
@@ -129,7 +165,8 @@ class Session:
                 delay = min(delay * 1.5, POLL_MAX_SECONDS)
                 continue
             delay, idle_since = POLL_MIN_SECONDS, time.monotonic()
-            status, result = self.execute(command)
+            with Heartbeat(self.client):
+                status, result = self.execute(command)
             self.client.call("post_result", {"seq": command["seq"], "status": status, "result": result})
             if command["kind"] == "close":
                 return "closed"
