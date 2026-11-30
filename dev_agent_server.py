@@ -1191,6 +1191,9 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
     }
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
+    // What the page's own scripts threw, so a page that drew nothing can say why.
+    const pageErrors = [];
+    page.on('pageerror', (error) => { if (pageErrors.length < 5) pageErrors.push(String(error).slice(0, 300)); });
     const response = await page.goto(process.env.SNAP_URL);
     if (response && response.status() >= 400) throw new Error(`the page answered ${response.status()}`);
     // The desk draws a page in steps (header first, then the form after its document loads), so no single selector or
@@ -1205,6 +1208,15 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
       await page.waitForTimeout(500);
     }
     const snapshot = await page.locator('body').ariaSnapshot();
+    // A desk page that drew is never empty: its page container holds the list, form or workspace.
+    if (/^\\/(app|desk)(\\/|$)/.test(new URL(page.url()).pathname)) {
+      // The desk keeps one container per page it has opened and hides the others, so any one with text counts.
+      const drawn = await page.evaluate(() => [...document.querySelectorAll('.page-container')].some((container) => container.innerText.trim()));
+      if (!drawn) {
+        process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ page_empty: true, page_errors: pageErrors }));
+        return;
+      }
+    }
     // A manual's screenshot: a box round the element the step names and the step's number beside it, drawn on the page itself.
     const selector = process.env.SNAP_SELECTOR, callout = process.env.SNAP_CALLOUT;
     let box = null;
@@ -1218,7 +1230,7 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
         box = null;
       }
       if (!box) {
-        process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ element_missing: selector }));
+        process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ element_missing: selector, page_errors: pageErrors }));
         return;
       }
     }
@@ -1239,7 +1251,7 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
     }
     if (refused) throw new Error(`the page reached an address that is not allowed: ${refused.slice(0, 200)}`);
     const shot = await page.screenshot({ type: 'jpeg', quality: 60 });
-    process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ snapshot: snapshot.slice(0, 200000), screenshot_base64: shot.toString('base64') }));
+    process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ snapshot: snapshot.slice(0, 200000), screenshot_base64: shot.toString('base64'), page_errors: pageErrors }));
   } finally { await browser.close(); }
 })().catch((e) => { console.error(String(e).slice(0, 500)); process.exit(2); });
 """
@@ -1613,8 +1625,14 @@ def browser_snapshot(target_app, args):
     if not line:
         return {"error": f"the page could not be captured (exit {run.returncode}): {_tail(run, env['TEST_PASSWORD'])}"}
     answer = json.loads(line[len("SNAPSHOT_JSON="):])
+    page_errors = answer.pop("page_errors")
+    reported = f"; the page reported: {' | '.join(page_errors)}" if page_errors else ""
+    if answer.get("page_empty"):
+        return {"error": f"the desk page {url} drew nothing{reported}"}
     if answer.get("element_missing"):
-        return {"error": f"element not found on {url}: {selector}"}
+        return {"error": f"element not found on {url}: {selector}{reported}"}
+    if page_errors:
+        answer["page_errors"] = page_errors
     return {"url": url, "role": role, **answer}
 
 

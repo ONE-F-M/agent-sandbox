@@ -408,7 +408,7 @@ class TestingAgentCase(SessionCase):
             self.restored = stdin.read()
             return done()
         if args[0] == "node":
-            answer = getattr(self, "node_answer", {"snapshot": "- heading 'Home'", "screenshot_base64": "abc"})
+            answer = getattr(self, "node_answer", {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": []})
             return done("noise\nSNAPSHOT_JSON=" + json.dumps(answer))
         if args[0].endswith("python") and "JOB_METHOD" in (env or {}):
             ok = env["JOB_METHOD"] in self.scheduled
@@ -1046,9 +1046,28 @@ class TestSpecs(TestingAgentCase):
         self.assertLess(script.index("element_missing"), script.index("page.screenshot("))
 
     def test_browser_snapshot_reports_an_element_that_is_not_on_the_page(self):
-        self.node_answer = {"element_missing": "text=Nope"}
+        self.node_answer = {"element_missing": "text=Nope", "page_errors": []}
         result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Nope"})
         self.assertEqual(result, {"error": "element not found on /app/home: text=Nope"})
+
+    def test_browser_snapshot_fails_a_desk_page_that_drew_nothing_and_says_what_the_page_reported(self):
+        self.node_answer = {"page_empty": True, "page_errors": ["ReferenceError: lending is not defined"]}
+        result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/todo", "role": "Sales User"})
+        self.assertEqual(result, {"error": "the desk page /app/todo drew nothing; the page reported: ReferenceError: lending is not defined"})
+        script = srv._SNAPSHOT_SCRIPT
+        # only a desk page is held to this, and it is checked before the picture is taken
+        self.assertIn("(app|desk)", script)
+        self.assertLess(script.index("page_empty"), script.index("page.screenshot("))
+
+    def test_browser_snapshot_passes_on_what_the_page_reported(self):
+        self.node_answer = {"element_missing": "text=Nope", "page_errors": ["TypeError: x is undefined"]}
+        result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Nope"})
+        self.assertEqual(result["error"], "element not found on /app/home: text=Nope; the page reported: TypeError: x is undefined")
+        self.node_answer = {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": ["TypeError: x is undefined"]}
+        result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User"})
+        self.assertEqual((result["screenshot_base64"], result["page_errors"]), ("abc", ["TypeError: x is undefined"]))
+        self.node_answer = {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": []}
+        self.assertNotIn("page_errors", srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User"}))
 
     def test_browser_snapshot_refuses_a_selector_or_callout_it_cannot_use(self):
         for over in ({"selector": "x" * 301}, {"selector": 5}, {"callout": "1; rm"}, {"callout": 1000}):
