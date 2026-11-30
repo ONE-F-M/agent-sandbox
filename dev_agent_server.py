@@ -1681,20 +1681,46 @@ def _asset_url(answer):
     return None
 
 
-def _videos_by_criterion(run_dir):
+_ASSERT_LINE = re.compile(r"//\s*ASSERT\s+(AC\s*\d+)\s*:\s*(.+)", re.I)
+
+
+def _api_only_criteria(run_dir):
+    """The criteria whose recorded assertions are all API checks, so a recording of the browser shows nothing about them. Such a spec
+    logs in and then asserts on page.request, which never touches the page: the video is a login and the Desk home, the same for every
+    criterion. An assertion tagged "(UI" makes its criterion a UI one; a criterion with no "// ASSERT ACn:" line keeps its video."""
+    lines = {}
+    try:
+        names = os.listdir(run_dir)
+    except OSError:
+        return set()
+    for name in names:
+        if not name.endswith(".js"):
+            continue
+        try:
+            with open(os.path.join(run_dir, name), errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for found in _ASSERT_LINE.finditer(text):
+            lines.setdefault(re.sub(r"\s+", "", found.group(1)).upper(), []).append(found.group(2))
+    return {key for key, texts in lines.items() if not any("(ui" in text.lower() for text in texts)}
+
+
+def _videos_by_criterion(run_dir, with_api_only=False):
     """criterion -> the video to send: the desktop run's, when it left one, and of those the longest. A criterion often has several
-    specs; the first one is usually the shortest check, so the video that shows the most work is the better evidence. None when
-    run_specs has not run."""
+    specs; the first one is usually the shortest check, so the video that shows the most work is the better evidence. A criterion
+    checked only through the API has none unless with_api_only is set. None when run_specs has not run."""
     try:
         with open(os.path.join(run_dir, "results-head.json")) as fh:
             results = json.load(fh)
     except (OSError, ValueError):
         return None
+    skipped = set() if with_api_only else _api_only_criteria(run_dir)
     chosen = {}
     for entry in sorted(results, key=lambda r: (r.get("viewport") != "desktop", -(r.get("duration_ms") or 0))):
         video = entry.get("video")
         key = entry.get("criterion") or entry.get("file")
-        if key and video and os.path.isfile(video) and os.path.getsize(video) > 0 and key not in chosen:
+        if key and key.upper() not in skipped and video and os.path.isfile(video) and os.path.getsize(video) > 0 and key not in chosen:
             chosen[key] = video
     return chosen
 
@@ -1732,6 +1758,10 @@ def upload_videos(target_app, args):
         return _failed("validate", error)
     run_dir = _spec_run_dir(run_id)
     videos = _videos_by_criterion(run_dir) if os.path.isdir(run_dir) else None
+    if videos == {} and _videos_by_criterion(run_dir, with_api_only=True):
+        # Every criterion that left a video was checked through the API: there is nothing worth filming, and that is not an error.
+        return {"status": "videos_uploaded", "run_id": run_id, "path": "none", "uploads": [], "deleted": _delete_videos(run_dir),
+                "note": "every criterion was checked through the API, so no video was sent"}
     if not videos:
         return _failed("no_videos", "there are no videos for this run: call run_specs first, and check the specs recorded video")
     body = args.get("comment_body") if isinstance(args.get("comment_body"), str) and args.get("comment_body").strip() else _DEFAULT_COMMENT
