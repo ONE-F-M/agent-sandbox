@@ -136,12 +136,16 @@ class Session:
         self.idle_timeout = settings.get("idle_timeout_seconds", 600) + IDLE_GRACE_SECONDS
         self.app_dir = f"{srv.BENCH_DIR}/apps/{self.target_app}"
         self.head_branch = srv._head_branch_for(self.target_app, self.git_branch, "", self.work_item)
+        # A session that only looks at pages, such as a manual's screenshots, changes no code and gets no branch.
+        self.needs_branch = settings.get("needs_branch", True)
         self.unpushed = False
         self.last_push = time.monotonic()
 
     def prepare(self):
         """Check the branch out once. Every later command works on this checkout."""
         os.environ["GITHUB_TOKEN"] = self.github_token
+        if not self.needs_branch:
+            return
         ok, err = srv._checkout_or_create_head_branch(self.target_app, self.git_branch, self.head_branch)
         if not ok:
             raise RuntimeError(err)

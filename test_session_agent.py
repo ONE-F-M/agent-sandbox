@@ -106,6 +106,16 @@ class TestPreparing(SessionCase):
         with open(os.path.join(self.app, "processa/a.py")) as fh:
             self.assertEqual(fh.read(), "1 two\n")
 
+    def test_a_session_that_needs_no_branch_creates_and_pushes_none(self):
+        before = git(self.origin, "branch")
+        client = FakeClient()
+        session = agent.Session(client, {**SETTINGS, "work_item": "DOC-REQ-1", "needs_branch": False, "github_token": "tok"})
+        session.prepare()
+        self.assertEqual(git(self.origin, "branch"), before)
+        self.assertNotIn("DOC-REQ-1", git(self.app, "branch"))
+        self.assertEqual(os.environ["GITHUB_TOKEN"], "tok")
+        os.environ["GITHUB_TOKEN"] = ""
+
     def test_the_token_is_exported_for_pushes_and_a_failed_checkout_is_an_error(self):
         self._session(github_token="tok")
         self.assertEqual(os.environ["GITHUB_TOKEN"], "tok")
