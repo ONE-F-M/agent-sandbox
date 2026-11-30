@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -38,7 +39,7 @@ class FakeClient:
         self.commands = list(commands)
         self.sent = []
 
-    def call(self, endpoint, body):
+    def call(self, endpoint, body, tries=None):
         self.sent.append((endpoint, body))
         if endpoint == "next_command":
             return {"accepted": True, "command": self.commands.pop(0) if self.commands else None}
@@ -1774,6 +1775,68 @@ class TestMobileWebBuild(TestingAgentCase):
 
 
 
+class TestHeartbeat(SessionCase):
+    """A command can outrun Processa's 300 seconds of silence, so a thread says the session is alive while it runs."""
+
+    def beats(self, client):
+        return [i for i, (endpoint, _body) in enumerate(client.sent) if endpoint == "heartbeat"]
+
+    def wait_for_beats(self, client, count):
+        deadline = time.monotonic() + 5
+        while len(self.beats(client)) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return len(self.beats(client))
+
+    def test_it_beats_while_the_block_runs_and_stops_when_it_ends(self):
+        client = FakeClient()
+        with patch.object(agent, "HEARTBEAT_SECONDS", 0.02):
+            with agent.Heartbeat(client):
+                self.assertGreaterEqual(self.wait_for_beats(client, 3), 3)
+            settled = len(self.beats(client))
+            time.sleep(0.15)
+        self.assertEqual(len(self.beats(client)), settled)  # nothing is sent after the command is over
+
+    def test_a_beat_is_one_try_with_no_retry_and_carries_nothing_but_the_session(self):
+        client = MagicMock()
+        with patch.object(agent, "HEARTBEAT_SECONDS", 0.01), agent.Heartbeat(client):
+            deadline = time.monotonic() + 5
+            while not client.call.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+        client.call.assert_called_with("heartbeat", {}, tries=1)
+
+    def test_a_failing_beat_never_stops_the_command_or_the_later_beats_and_is_reported_once(self):
+        client = MagicMock()
+        client.call.side_effect = urllib.error.URLError("down")
+        out = io.StringIO()
+        with patch.object(agent, "HEARTBEAT_SECONDS", 0.01), patch("sys.stdout", out):
+            with agent.Heartbeat(client):
+                deadline = time.monotonic() + 5
+                while client.call.call_count < 4 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        self.assertGreaterEqual(client.call.call_count, 4)
+        self.assertEqual(out.getvalue().count("heartbeat failed"), 1)
+
+    def test_a_slow_command_is_covered_by_beats_before_its_result_and_none_after(self):
+        session, client = self._session([self._command(1, "tool", "read_file", path="README.md"), self._command(2, "close")])
+
+        def execute(command):
+            if command["seq"] == 1:  # the slow one: it does not finish until the agent has beaten twice
+                self.wait_for_beats(client, 2)
+            return "ok", {}
+
+        with patch.object(agent, "HEARTBEAT_SECONDS", 0.02), patch.object(session, "execute", side_effect=execute):
+            self.assertEqual(session.run(), "closed")
+        endpoints = [endpoint for endpoint, _ in client.sent]
+        self.assertGreaterEqual(endpoints[: endpoints.index("post_result")].count("heartbeat"), 2)
+        self.assertEqual(endpoints[-1], "post_result")  # no beat trails the last result
+
+    def test_a_poll_is_never_replaced_by_a_beat_so_a_pending_command_is_only_taken_by_next_command(self):
+        client = FakeClient()
+        with patch.object(agent, "HEARTBEAT_SECONDS", 0.01), agent.Heartbeat(client):
+            self.wait_for_beats(client, 2)
+        self.assertEqual({endpoint for endpoint, _ in client.sent}, {"heartbeat"})
+
+
 class TestTheClient(unittest.TestCase):
     def _response(self, payload):
         response = MagicMock()
@@ -1860,6 +1923,14 @@ class TestTheClient(unittest.TestCase):
         ) as urlopen:
             self.assertEqual(client.call("next_command", {}), {"ok": 1})
         self.assertEqual(urlopen.call_count, 4)
+
+    def test_a_caller_can_ask_for_a_single_try_so_a_beat_never_waits_out_a_failure(self):
+        client = agent.Processa("https://p.example", "S")
+        with patch.object(agent.time, "sleep"), patch.object(
+            agent.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")
+        ) as urlopen, self.assertRaises(urllib.error.URLError):
+            client.call("heartbeat", {}, tries=1)
+        self.assertEqual(urlopen.call_count, 1)
 
     def test_a_network_failure_that_never_clears_raises_after_the_tries(self):
         client = agent.Processa("https://p.example", "S")
