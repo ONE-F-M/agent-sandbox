@@ -30,8 +30,18 @@ IDLE_GRACE_SECONDS = 180
 # About 90 seconds of retrying, so a Processa deploy or a dropped tunnel does not end a live session.
 CALL_TRIES = 10
 CALL_BACKOFF_MAX_SECONDS = 15
-# A tunnel that is briefly offline answers 404; 408, 425 and 429 are also worth waiting out.
-RETRY_CLIENT_CODES = frozenset({404, 408, 425, 429})
+# A tunnel that is briefly offline answers 404; 408, 425 and 429 are also worth waiting out. So is 403: on 29 Nov nine live
+# sessions got one at the same moment and each exited at once. A real refusal still ends the session, after the same wait.
+RETRY_CLIENT_CODES = frozenset({403, 404, 408, 425, 429})
+BODY_LOG_CHARS = 200
+
+
+def _body_start(error):
+    """The first characters of an error response, on one line. Never raises: a body that cannot be read is just not shown."""
+    try:
+        return error.read(BODY_LOG_CHARS).decode("utf-8", "replace").replace("\n", " ").strip()
+    except Exception:  # noqa: BLE001 - a log line must not turn a retryable error into a crash
+        return "(no body)"
 
 
 class SessionRefused(Exception):
@@ -57,6 +67,8 @@ class Processa:
                     data = json.loads(response.read() or b"{}")
                 return data.get("message", data)
             except urllib.error.HTTPError as exc:
+                # What Processa answered is the only way to tell a block at the edge from a refused session, so it is logged.
+                print(f"[session_agent] {endpoint} answered {exc.code} (try {attempt + 1}): {_body_start(exc)}", flush=True)
                 if exc.code < 500 and exc.code not in RETRY_CLIENT_CODES:
                     raise
                 last = exc

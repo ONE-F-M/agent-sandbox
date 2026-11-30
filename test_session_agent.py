@@ -1771,10 +1771,39 @@ class TestTheClient(unittest.TestCase):
         ) as urlopen:
             self.assertEqual(client.call("next_command", {}), {"ok": 1})
         self.assertEqual(urlopen.call_count, 2)
-        refused = urllib.error.HTTPError("u", 403, "no", {}, io.BytesIO())
-        with patch.object(agent.urllib.request, "urlopen", side_effect=refused) as urlopen, self.assertRaises(urllib.error.HTTPError):
+        for code in (400, 401):  # a request Processa will never accept is not retried
+            refused = urllib.error.HTTPError("u", code, "no", {}, io.BytesIO())
+            with patch.object(agent.urllib.request, "urlopen", side_effect=refused) as urlopen, self.assertRaises(urllib.error.HTTPError):
+                client.call("next_command", {})
+            self.assertEqual(urlopen.call_count, 1, code)
+
+    def test_a_403_that_clears_is_waited_out_and_one_that_never_clears_raises_after_the_tries(self):
+        client = agent.Processa("https://p.example", "S")
+        blocked = urllib.error.HTTPError("u", 403, "forbidden", {}, io.BytesIO(b"<html>blocked</html>"))
+        with patch.object(agent.time, "sleep"), patch.object(
+            agent.urllib.request, "urlopen", side_effect=[blocked] * 3 + [self._response({"ok": 1})]
+        ) as urlopen:
+            self.assertEqual(client.call("next_command", {}), {"ok": 1})
+        self.assertEqual(urlopen.call_count, 4)
+        with patch.object(agent.time, "sleep"), patch.object(agent.urllib.request, "urlopen", side_effect=blocked) as urlopen, \
+                self.assertRaises(urllib.error.HTTPError) as caught:
             client.call("next_command", {})
-        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual((urlopen.call_count, caught.exception.code), (agent.CALL_TRIES, 403))
+
+    def test_the_status_and_the_start_of_the_body_are_logged_on_each_http_error_and_never_crash_the_retry(self):
+        client = agent.Processa("https://p.example", "S")
+        blocked = urllib.error.HTTPError("u", 403, "forbidden", {}, io.BytesIO(b"<html>\nblocked by policy " + b"x" * 500))
+        unreadable = urllib.error.HTTPError("u", 403, "forbidden", {}, MagicMock(read=MagicMock(side_effect=OSError("gone"))))
+        out = io.StringIO()
+        with patch.object(agent.time, "sleep"), patch("sys.stdout", out), patch.object(
+            agent.urllib.request, "urlopen", side_effect=[blocked, unreadable, self._response({"ok": 1})]
+        ):
+            self.assertEqual(client.call("next_command", {}), {"ok": 1})
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("next_command answered 403 (try 1): <html> blocked by policy", lines[0])
+        self.assertLessEqual(len(lines[0]), 330)  # the body is cut, not dumped
+        self.assertIn("(try 2): (no body)", lines[1])
 
     def test_a_connection_that_drops_for_a_while_is_waited_out(self):
         client = agent.Processa("https://p.example", "S")
