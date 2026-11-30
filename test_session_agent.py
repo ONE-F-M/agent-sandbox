@@ -1059,6 +1059,12 @@ class TestSpecs(TestingAgentCase):
         self.assertIn("(app|desk)", script)
         self.assertLess(script.index("page_empty"), script.index("page.screenshot("))
 
+    def test_the_browser_gets_a_real_locale_and_only_a_visible_desk_page_counts_as_drawn(self):
+        # A container hands Chrome C.UTF-8, which the desk's new Intl.Locale(navigator.language) rejects.
+        self.assertIn("locale: 'en-US'", srv._SNAPSHOT_SCRIPT[: srv._SNAPSHOT_SCRIPT.index("newPage()")])
+        self.assertIn("locale: 'en-US'", srv._SPEC_CONFIG)
+        self.assertIn("container.checkVisibility() && container.innerText.trim()", srv._SNAPSHOT_SCRIPT)
+
     def test_browser_snapshot_passes_on_what_the_page_reported(self):
         self.node_answer = {"element_missing": "text=Nope", "page_errors": ["TypeError: x is undefined"]}
         result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Nope"})
