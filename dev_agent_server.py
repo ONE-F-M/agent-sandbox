@@ -1157,7 +1157,7 @@ const out = process.env.SPEC_OUTPUT_DIR;
 module.exports = defineConfig({
   testDir: __dirname, outputDir: out + '/artifacts', reporter: [['json', { outputFile: out + '/report.json' }]],
   workers: 1, retries: 1, timeout: 60000,
-  use: { baseURL: process.env.SPEC_BASE_URL, trace: 'off', launchOptions: { args: ['--no-sandbox', '--disable-dev-shm-usage'] } },
+  use: { baseURL: process.env.SPEC_BASE_URL, locale: 'en-US', trace: 'off', launchOptions: { args: ['--no-sandbox', '--disable-dev-shm-usage'] } },
   projects: [
     { name: 'desktop', use: { viewport: { width: 1280, height: 720 }, video: { mode: 'on', size: { width: 1280, height: 720 } } } },
     { name: 'mobile', grep: /@ui/, use: { viewport: { width: 390, height: 844 }, video: { mode: 'on', size: { width: 390, height: 844 } } } },
@@ -1172,7 +1172,8 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
   const base = process.env.SPEC_BASE_URL;
   const browser = await chromium.launch({ args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   try {
-    const context = await browser.newContext({ baseURL: base || undefined, viewport: { width: 1280, height: 720 }, serviceWorkers: 'block' });
+    // A container hands Chrome a language such as C.UTF-8, and the desk's new Intl.Locale(navigator.language) throws on it.
+    const context = await browser.newContext({ baseURL: base || undefined, viewport: { width: 1280, height: 720 }, serviceWorkers: 'block', locale: 'en-US' });
     let refused = '';
     if (process.env.SNAP_USER) {
       const login = await context.request.post(base + '/api/method/login', { form: { usr: process.env.SNAP_USER, pwd: process.env.SNAP_PASSWORD } });
@@ -1210,8 +1211,8 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
     const snapshot = await page.locator('body').ariaSnapshot();
     // A desk page that drew is never empty: its page container holds the list, form or workspace.
     if (/^\\/(app|desk)(\\/|$)/.test(new URL(page.url()).pathname)) {
-      // The desk keeps one container per page it has opened and hides the others, so any one with text counts.
-      const drawn = await page.evaluate(() => [...document.querySelectorAll('.page-container')].some((container) => container.innerText.trim()));
+      // The desk keeps one container per page it has opened and hides the others, so only a visible one with text counts.
+      const drawn = await page.evaluate(() => [...document.querySelectorAll('.page-container')].some((container) => container.checkVisibility() && container.innerText.trim()));
       if (!drawn) {
         process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ page_empty: true, page_errors: pageErrors }));
         return;
