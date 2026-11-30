@@ -515,6 +515,9 @@ _SHA = re.compile(r"\A[0-9a-f]{40}\Z")
 _PASSWORD_MAX = 128
 # Where a change needs a Desk bundle rebuilt: the app's public/ assets, plus its own frontend folder.
 _FRONTEND_DIRS = {"processa": ("frontend/",)}
+# `bench build` does not compile an app's own Vue app, so its pages (processa serves its whole UI from one) 404 on the site until
+# it is built: app -> (frontend folder, yarn script).
+_SPA_BUILDS = {"processa": ("frontend", "build:spa")}
 
 
 def _exec(args, env=None, cwd=None, timeout=None, stdin=None):
@@ -695,6 +698,8 @@ def prepare_site(target_app, payload):
     migrate = _exec(["bench", "--site", SITE_NAME, "migrate"], cwd=BENCH_DIR, timeout=1800)
     if migrate.returncode != 0:
         return _failed("migrate", "migration failed on the base branch", migration_tail=_tail(migrate, password))
+    if failure := _build_spa(target_app):  # the base's own UI, so a test that opens the app has a page to open
+        return failure
 
     env = {**os.environ, "SANDBOX_TEST_USERS": json.dumps(plan), "SANDBOX_TEST_PASSWORD": password, "SANDBOX_SITE": SITE_NAME}
     users = _exec([f"{BENCH_DIR}/env/bin/python", "-c", _ENSURE_USERS_SCRIPT], env=env, cwd=f"{BENCH_DIR}/sites", timeout=300)
@@ -754,6 +759,21 @@ def _frontend_changed(target_app, paths):
     """Only the app's public/ assets or its own frontend folder need a bundle rebuild; a backend change does not."""
     public = re.compile(rf"\A{re.escape(target_app)}/public/")
     return any(public.match(p) or p.startswith(_FRONTEND_DIRS.get(target_app, ())) for p in paths)
+
+
+def _build_spa(target_app):
+    """Compile the app's own Vue app when it has one. Returns None, or a failure result."""
+    spec = _SPA_BUILDS.get(target_app)
+    if not spec:
+        return None
+    folder, script = os.path.join(BENCH_DIR, "apps", target_app, spec[0]), spec[1]
+    install = _exec(["yarn", "install", "--frozen-lockfile"], cwd=folder, timeout=1800)  # frozen: yarn.lock is never rewritten
+    if install.returncode != 0:
+        return _failed("install", f"yarn install failed in {target_app}/{spec[0]}", build_tail=_tail(install))
+    build = _exec(["yarn", script], cwd=folder, timeout=3600)
+    if build.returncode != 0:
+        return _failed("build", f"yarn {script} failed in {target_app}/{spec[0]}", build_tail=_tail(build))
+    return None
 
 
 def _pid_alive(pid):
@@ -1006,7 +1026,9 @@ def checkout_pr_head(target_app, payload):
             build = _exec(["bench", "build", "--app", target_app], cwd=BENCH_DIR, timeout=3600)
             if build.returncode != 0:
                 return _failed("build", "bench build failed", build_tail=_tail(build), pr_head_sha=sha)
-        migrate = _exec(["bench", "--site", SITE_NAME, "migrate"], cwd=BENCH_DIR, timeout=1800)
+            if failure := _build_spa(target_app):
+                return {**failure, "pr_head_sha": sha}
+        migrate =_exec(["bench", "--site", SITE_NAME, "migrate"], cwd=BENCH_DIR, timeout=1800)
         if migrate.returncode != 0:
             return _failed("migrate", "migration failed on the pull request head", migration_tail=_tail(migrate), pr_head_sha=sha)
 
@@ -1540,6 +1562,8 @@ def run_specs_on_base(target_app, args):
         build = _exec(["bench", "build", "--app", target_app], cwd=BENCH_DIR, timeout=3600)
         if build.returncode != 0:
             return _failed("build", "bench build failed on the base", build_tail=_tail(build))
+        if failure := _build_spa(target_app):
+            return failure
     _pids, error = _start_services()
     if error:
         return _failed("start_services", error)
