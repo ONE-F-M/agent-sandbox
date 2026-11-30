@@ -1381,6 +1381,44 @@ class TestUploadVideos(TestingAgentCase):
         self.assertEqual([u["criterion"] for u in result["uploads"]], ["AC1"])
         self.assertEqual(self.http[1]["body"], b"w" * 800)  # the 5.3 s desktop video: not the 2.3 s one, not the longer mobile one
 
+    def write_spec_file(self, name, *assertions):
+        """A spec as Write Spec leaves it in the run's folder: one '// ASSERT ACn: ...' line per assertion."""
+        os.makedirs(self.run_dir, exist_ok=True)
+        with open(os.path.join(self.run_dir, name), "w") as fh:
+            fh.write("test('x', async ({ page }) => {\n" + "".join(f"  // ASSERT {line}\n" for line in assertions) + "});\n")
+
+    def test_a_criterion_checked_only_through_the_api_gets_no_video_and_the_others_keep_theirs(self):
+        self.make_videos([("AC1", "desktop", 500), ("AC2", "desktop", 600), ("AC3", "desktop", 700), ("AC4", "desktop", 800)])
+        self.write_spec_file("ac1.spec.js", "AC1: the scheduler entry is gone (server, REST)")
+        self.write_spec_file("ac2.spec.js", "AC2: the page lists every user in its own row (UI)")
+        self.write_spec_file("ac3.spec.js", "AC3: the API refuses (server, REST)", "AC3: the form shows the error (UI)")
+        # AC4 has no recorded assertion line: it keeps its video
+        result = self.upload()
+        self.assertEqual([u["criterion"] for u in result["uploads"]], ["AC2", "AC3", "AC4"])
+        self.assertEqual([call["body"] for call in self.http if call["method"] == "POST"], [b"w" * 600, b"w" * 700, b"w" * 800])
+        self.assertEqual(self.left(), [])  # the skipped video is deleted with the others, so nothing lingers in the container
+
+    def test_when_every_criterion_was_checked_through_the_api_nothing_is_uploaded_and_that_is_not_an_error(self):
+        self.make_videos([("AC1", "desktop", 500), ("AC2", "desktop", 600)])
+        self.write_spec_file("ac1.spec.js", "AC1: one (server, REST)")
+        self.write_spec_file("ac2.spec.js", "ac 2: two (server)")
+        result = self.upload()
+        self.assertEqual((result["status"], result["path"], result["uploads"], result["deleted"]), ("videos_uploaded", "none", [], 2))
+        self.assertIn("checked through the API", result["note"])
+        self.assertEqual(self.http, [])  # no GitHub call at all
+        self.assertEqual(self.left(), [])
+
+    def test_the_api_only_rule_reads_the_tag_in_the_assertion_line_whatever_its_case_or_spacing(self):
+        self.write_spec_file("a.spec.js", "AC1: one (UI)", "AC2: two (ui, mobile)", "ac 3 : three (Server, REST)", "AC4: four (server, REST)")
+        self.write_spec_file("b.spec.js", "AC4: four again (server, REST)", "AC5: five")  # an untagged line is not a UI tag
+        self.assertEqual(srv._api_only_criteria(self.run_dir), {"AC3", "AC4", "AC5"})
+        self.assertEqual(srv._api_only_criteria(os.path.join(self.root, "no-such-run")), set())
+
+    def test_a_run_whose_specs_left_no_video_is_still_refused_not_reported_as_nothing_to_send(self):
+        self.make_videos([("AC1", "desktop", None)])
+        self.write_spec_file("ac1.spec.js", "AC1: one (server, REST)")
+        self.assertEqual(self.upload()["step"], "no_videos")
+
     def test_the_local_videos_are_deleted_only_after_every_upload_worked(self):
         self.make_videos([("AC1", "desktop", 500), ("AC2", "desktop", 700), ("AC2", "mobile", 800)])
         self.assertEqual(len(self.left()), 3)
