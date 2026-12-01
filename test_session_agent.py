@@ -1041,14 +1041,17 @@ class TestSpecs(TestingAgentCase):
         self.assertEqual((env["SNAP_SELECTOR"], env["SNAP_CALLOUT"]), ("text=Save", "3"))
         self.assertNotIn("text=Save", " ".join(args))
         script = srv._SNAPSHOT_SCRIPT
-        # the box and the number are drawn before the picture is taken, and a missing element ends the capture without one
+        # the box is drawn before the picture, on the first visible match, and a missing element comes with the picture
         self.assertLess(script.index("border:3px solid"), script.index("page.screenshot("))
-        self.assertLess(script.index("element_missing"), script.index("page.screenshot("))
+        self.assertIn("selector + ' >> visible=true'", script)
+        self.assertGreater(script.index("element_missing"), script.index("page.screenshot("))
 
     def test_browser_snapshot_reports_an_element_that_is_not_on_the_page(self):
-        self.node_answer = {"element_missing": "text=Nope", "page_errors": []}
+        self.node_answer = {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": [], "element_missing": "text=Nope"}
         result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Nope"})
-        self.assertEqual(result, {"error": "element not found on /app/home: text=Nope"})
+        self.assertEqual(result["screenshot_base64"], "abc")
+        self.assertEqual(result["element_missing"], "element not found on /app/home: text=Nope")
+        self.assertNotIn("error", result)
 
     def test_browser_snapshot_fails_a_desk_page_that_drew_nothing_and_says_what_the_page_reported(self):
         self.node_answer = {"page_empty": True, "page_errors": ["ReferenceError: lending is not defined"]}
@@ -1066,9 +1069,9 @@ class TestSpecs(TestingAgentCase):
         self.assertIn("container.checkVisibility() && container.innerText.trim()", srv._SNAPSHOT_SCRIPT)
 
     def test_browser_snapshot_passes_on_what_the_page_reported(self):
-        self.node_answer = {"element_missing": "text=Nope", "page_errors": ["TypeError: x is undefined"]}
+        self.node_answer = {"screenshot_base64": "abc", "page_errors": ["TypeError: x is undefined"], "element_missing": "text=Nope"}
         result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User", "selector": "text=Nope"})
-        self.assertEqual(result["error"], "element not found on /app/home: text=Nope; the page reported: TypeError: x is undefined")
+        self.assertEqual(result["element_missing"], "element not found on /app/home: text=Nope; the page reported: TypeError: x is undefined")
         self.node_answer = {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": ["TypeError: x is undefined"]}
         result = srv.browser_snapshot("processa", {"run_id": "run-1", "url": "/app/home", "role": "Sales User"})
         self.assertEqual((result["screenshot_base64"], result["page_errors"]), ("abc", ["TypeError: x is undefined"]))
