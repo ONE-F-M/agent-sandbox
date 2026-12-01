@@ -1222,17 +1222,14 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
     const selector = process.env.SNAP_SELECTOR, callout = process.env.SNAP_CALLOUT;
     let box = null;
     if (selector) {
-      const target = page.locator(selector).first();
+      // The first visible match: a page often holds a hidden copy of the same text, such as a collapsed menu's label.
+      const target = page.locator(selector + ' >> visible=true').first();
       try {
         await target.waitFor({ state: 'visible', timeout: 5000 });
         await target.scrollIntoViewIfNeeded();
         box = await target.boundingBox();
       } catch (e) {
         box = null;
-      }
-      if (!box) {
-        process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ element_missing: selector, page_errors: pageErrors }));
-        return;
       }
     }
     if (box || callout) {
@@ -1252,7 +1249,8 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
     }
     if (refused) throw new Error(`the page reached an address that is not allowed: ${refused.slice(0, 200)}`);
     const shot = await page.screenshot({ type: 'jpeg', quality: 60 });
-    process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ snapshot: snapshot.slice(0, 200000), screenshot_base64: shot.toString('base64'), page_errors: pageErrors }));
+    const missing = selector && !box ? { element_missing: selector } : {};
+    process.stdout.write('SNAPSHOT_JSON=' + JSON.stringify({ snapshot: snapshot.slice(0, 200000), screenshot_base64: shot.toString('base64'), page_errors: pageErrors, ...missing }));
   } finally { await browser.close(); }
 })().catch((e) => { console.error(String(e).slice(0, 500)); process.exit(2); });
 """
@@ -1588,7 +1586,8 @@ def run_specs_on_base(target_app, args):
 
 def browser_snapshot(target_app, args):
     """AC5: the accessibility snapshot and a screenshot of a page, as a role's test user, within 60 seconds.
-    With selector, that element is boxed in the screenshot, and callout is the number drawn beside it.
+    With selector, that element is boxed in the screenshot, and callout is the number drawn beside it; a selector that
+    matches nothing visible still returns the page, unboxed, with element_missing saying so.
     An https url is a public page: it is opened signed out, and needs no prepared site and no role."""
     run_id, url, role = args.get("run_id"), args.get("url"), args.get("role")
     selector, callout = args.get("selector") or "", str(args.get("callout") or "")
@@ -1630,8 +1629,9 @@ def browser_snapshot(target_app, args):
     reported = f"; the page reported: {' | '.join(page_errors)}" if page_errors else ""
     if answer.get("page_empty"):
         return {"error": f"the desk page {url} drew nothing{reported}"}
-    if answer.get("element_missing"):
-        return {"error": f"element not found on {url}: {selector}{reported}"}
+    if answer.pop("element_missing", None):
+        # The page is still returned, without a box, so the step keeps a picture.
+        answer["element_missing"] = f"element not found on {url}: {selector}{reported}"
     if page_errors:
         answer["page_errors"] = page_errors
     return {"url": url, "role": role, **answer}
