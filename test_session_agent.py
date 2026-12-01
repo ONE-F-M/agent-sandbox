@@ -1041,8 +1041,7 @@ class TestSpecs(TestingAgentCase):
         self.assertEqual((env["SNAP_SELECTOR"], env["SNAP_CALLOUT"]), ("text=Save", "3"))
         self.assertNotIn("text=Save", " ".join(args))
         script = srv._SNAPSHOT_SCRIPT
-        # the box and the number are drawn before the picture is taken, the first visible match is boxed, and a missing
-        # element is reported with the picture
+        # the box is drawn before the picture, on the first visible match, and a missing element comes with the picture
         self.assertLess(script.index("border:3px solid"), script.index("page.screenshot("))
         self.assertIn("selector + ' >> visible=true'", script)
         self.assertGreater(script.index("element_missing"), script.index("page.screenshot("))

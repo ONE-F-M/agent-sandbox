@@ -1586,8 +1586,7 @@ def run_specs_on_base(target_app, args):
 
 def browser_snapshot(target_app, args):
     """AC5: the accessibility snapshot and a screenshot of a page, as a role's test user, within 60 seconds.
-    With selector, that element is boxed in the screenshot, and callout is the number drawn beside it; a selector that
-    matches nothing visible still returns the page, unboxed, with element_missing saying so.
+    With selector, its first visible match is boxed and callout numbered beside it; no match returns the page with element_missing.
     An https url is a public page: it is opened signed out, and needs no prepared site and no role."""
     run_id, url, role = args.get("run_id"), args.get("url"), args.get("role")
     selector, callout = args.get("selector") or "", str(args.get("callout") or "")
