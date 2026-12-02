@@ -1337,10 +1337,24 @@ def _criterion(*texts):
 
 
 _TEST_STATUS = {"expected": "passed", "unexpected": "failed", "flaky": "flaky", "skipped": "skipped"}
+_FAILING_ASSERTION_MAX = 1500  # holds a long Expected and Received; the PR comment shows up to 1,500 characters of it
+# A spec whose data is missing on the test site skips itself with test.skip(!row, 'environment: <what is missing>'). That is
+# Could not test, not a skip nobody explained, and the reason says what to seed.
+_ENVIRONMENT_SKIP = re.compile(r"^\s*environment\s*:", re.I)
+
+
+def _environment_reason(test):
+    """The reason of a skip that says the test site lacks the data the spec needs, or None."""
+    for note in test.get("annotations") or []:
+        text = str(note.get("description") or "")
+        if note.get("type") == "skip" and _ENVIRONMENT_SKIP.match(text):
+            return text.strip()[:300]
+    return None
 
 
 def _parse_report(report):
-    """One entry per spec and viewport: file, criterion id, status, failing assertion, duration and video path."""
+    """One entry per spec and viewport: file, criterion id, status, failing assertion, duration and video path. A spec skipped
+    for missing data is Could not test with the reason it gave."""
     results = []
 
     def walk(suite, file):
@@ -1350,12 +1364,15 @@ def _parse_report(report):
                 runs = test.get("results") or []
                 failing = next((r.get("error", {}).get("message") for r in runs if r.get("error")), None)
                 video = next((a.get("path") for r in reversed(runs) for a in r.get("attachments", []) if a.get("name") == "video"), None)
+                status = _TEST_STATUS.get(test.get("status"), "failed")
+                missing = _environment_reason(test) if status == "skipped" else None
                 results.append({
                     "file": spec.get("file") or file, "criterion": _criterion(spec.get("title"), spec.get("file") or file),
                     "title": spec.get("title"), "viewport": "mobile" if test.get("projectName") == "mobile" else "desktop",
-                    "status": _TEST_STATUS.get(test.get("status"), "failed"),
-                    "failing_assertion": _ANSI.sub("", failing).strip()[:500] if failing else None,
+                    "status": "could_not_test" if missing else status,
+                    "failing_assertion": _ANSI.sub("", failing).strip()[:_FAILING_ASSERTION_MAX] if failing else None,
                     "duration_ms": int(sum(r.get("duration", 0) for r in runs)), "video": video,
+                    **({"reason": missing} if missing else {}),
                 })
         for child in suite.get("suites", []):
             walk(child, file)
