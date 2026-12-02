@@ -1970,3 +1970,53 @@ class TestMobileUnitTestsRunOnceAndAreScoped(unittest.TestCase):
             passed, stdout, _stderr, _failing = srv._run_tests("mobile_app_ionic", "staging")
         self.assertFalse(passed)
         self.assertIn("Header.spec.js", stdout)
+
+
+def _report(*tests):
+    """A Playwright JSON report with one spec per (title, status, extra) test."""
+    return {"suites": [{"file": "ac.spec.js", "specs": [
+        {"title": title, "file": "ac.spec.js", "tests": [{"status": status, "projectName": "desktop", "results": [], **extra}]}
+        for title, status, extra in tests
+    ]}]}
+
+
+class TestParseReport(unittest.TestCase):
+    def test_a_long_failing_assertion_keeps_its_expected_and_received(self):
+        message = "expect(locator).toHaveText(expected)\n\nExpected: '" + "e" * 900 + "'\nReceived: '" + "r" * 400 + "'"
+        report = {"suites": [{"file": "ac.spec.js", "specs": [{"title": "AC1: x", "tests": [{
+            "status": "unexpected", "results": [{"error": {"message": message}}]}]}]}]}
+        (entry,) = srv._parse_report(report)
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["failing_assertion"], message)
+        self.assertIn("Received: '" + "r" * 400, entry["failing_assertion"])
+
+    def test_the_failing_assertion_is_cut_at_the_limit(self):
+        report = {"suites": [{"specs": [{"title": "AC1: x", "tests": [{
+            "status": "unexpected", "results": [{"error": {"message": "x" * 5000}}]}]}]}]}
+        (entry,) = srv._parse_report(report)
+        self.assertEqual(len(entry["failing_assertion"]), srv._FAILING_ASSERTION_MAX)
+
+    def test_a_spec_skipped_for_missing_data_is_could_not_test_with_its_reason(self):
+        skip = {"annotations": [{"type": "skip", "description": "environment: no Employee with a Leave Allocation"}]}
+        (entry,) = srv._parse_report(_report(("AC1: balance is shown", "skipped", skip)))
+        self.assertEqual(entry["status"], "could_not_test")
+        self.assertEqual(entry["reason"], "environment: no Employee with a Leave Allocation")
+        self.assertEqual(entry["criterion"], "AC1")
+
+    def test_the_marker_is_not_case_sensitive_and_the_reason_is_capped(self):
+        skip = {"annotations": [{"type": "skip", "description": "Environment : " + "m" * 600}]}
+        (entry,) = srv._parse_report(_report(("AC1: x", "skipped", skip)))
+        self.assertEqual(entry["status"], "could_not_test")
+        self.assertEqual(len(entry["reason"]), 300)
+
+    def test_any_other_skip_stays_skipped_and_has_no_reason(self):
+        for note in ([], [{"type": "skip", "description": "flaky on CI"}], [{"type": "fixme", "description": "environment: x"}]):
+            (entry,) = srv._parse_report(_report(("AC1: x", "skipped", {"annotations": note})))
+            self.assertEqual(entry["status"], "skipped")
+            self.assertNotIn("reason", entry)
+
+    def test_an_environment_note_on_a_test_that_ran_does_not_change_its_status(self):
+        skip = {"annotations": [{"type": "skip", "description": "environment: x"}]}
+        (entry,) = srv._parse_report(_report(("AC1: x", "expected", skip)))
+        self.assertEqual(entry["status"], "passed")
+        self.assertNotIn("reason", entry)
