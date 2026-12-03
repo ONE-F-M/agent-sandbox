@@ -85,6 +85,41 @@ def step_company(frappe):
     return 1
 
 
+def _custom_fields(frappe):
+    """(doctype, field dict) for every custom field one_fm defines; none if one_fm is not installed."""
+    if "one_fm" not in frappe.get_installed_apps():
+        return []
+    from one_fm.setup.custom_field import get_custom_fields
+
+    return [(dt, f) for dt, fs in get_custom_fields().items() for f in (fs if isinstance(fs, list) else [fs])]
+
+
+def _has_custom_field(frappe, dt, field):
+    return frappe.db.exists("Custom Field", {"dt": dt, "fieldname": field["fieldname"]})
+
+
+def step_custom_fields(frappe):
+    """one_fm creates its custom fields in one batch at install, and a conflict part-way through skips the rest: 101 of the 125 Employee
+    fields were missing on a baked site (Employee.project among them), so seeding a Project failed with "Unknown column 'project'" from
+    one_fm's own Project hook. Each missing field is created on its own, from one_fm's own definitions."""
+    made, errors = 0, []
+    for dt, field in _custom_fields(frappe):
+        if _has_custom_field(frappe, dt, field):
+            continue
+        try:
+            doc = frappe.get_doc({**field, "doctype": "Custom Field", "dt": dt})
+            doc.flags.ignore_validate = True
+            doc.insert(ignore_permissions=True)
+            frappe.db.commit()  # one field at a time: a failure must not undo the ones before it
+            made += 1
+        except Exception as exc:  # noqa: BLE001 - reported with the field name below
+            frappe.db.rollback()
+            errors.append(f"{dt}.{field['fieldname']}: {type(exc).__name__}: {str(exc)[:120]}")
+    if errors:
+        raise RuntimeError(f"{len(errors)} custom fields could not be created: " + "; ".join(errors[:10]))
+    return made
+
+
 def step_master_data(frappe):
     return sum(_ensure(frappe, d, n, f) for d, n, f in MASTER_DATA)
 
@@ -157,7 +192,8 @@ def step_test_user_and_employee(frappe):
     return made
 
 
-STEPS = [("warehouse_type", step_warehouse_type), ("company", step_company), ("master_data", step_master_data),
+STEPS = [("warehouse_type", step_warehouse_type), ("company", step_company), ("custom_fields", step_custom_fields),
+         ("master_data", step_master_data),
          ("workflows", step_workflows), ("settings", step_settings), ("test_user_and_employee", step_test_user_and_employee)]
 
 
@@ -167,6 +203,8 @@ def verify(frappe):
     missing += [] if frappe.db.exists("Company", COMPANY) else [f"Company {COMPANY}"]
     missing += [f"setting {k}" for k, v in SETTINGS.items() if frappe.conf.get(k) != v]
     missing += [f"common setting {k}" for k, v in COMMON_SETTINGS.items() if frappe.get_common_site_config().get(k) != v]
+    absent = [f"{dt}.{f['fieldname']}" for dt, f in _custom_fields(frappe) if not _has_custom_field(frappe, dt, f)]
+    missing += [f"{len(absent)} one_fm custom fields (first: {', '.join(absent[:3])})"] if absent else []
     missing += [] if frappe.db.exists("User", TEST_EMAIL) else [f"User {TEST_EMAIL}"]
     missing += [] if frappe.db.exists("Employee", {"user_id": TEST_EMAIL}) else ["Employee for the test user"]
     missing += [f"Workflow {w['workflow_name']}" for w in _collect_workflows(frappe) if not frappe.db.exists("Workflow", w["workflow_name"])]
