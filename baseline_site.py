@@ -25,7 +25,9 @@ COMPANY, ABBR = "One Facilities Management", "ONEFM"  # same company prepare_sit
 TEST_EMAIL = "baseline.tester@sandbox.test"
 TEST_PASSWORD = os.environ.get("BASELINE_TEST_PASSWORD", "Sandbox-Baseline-1")  # a sandbox-only test credential
 TEST_ROLES = ["System Manager", "HR Manager", "HR User", "Employee"]
-SETTINGS = {"server_script_enabled": True, "mute_emails": 1, "allow_tests": True}
+SETTINGS = {"mute_emails": 1, "allow_tests": True}  # site_config.json
+# Frappe v15 reads server_script_enabled from common_site_config.json only (utils/safe_exec.py), so the site config does not enable it.
+COMMON_SETTINGS = {"server_script_enabled": True}
 WORKFLOW_APPS = [("one_fm", "one_fm.setup.workflow"), ("frappe_agile", "frappe_agile.setup.workflow")]
 YEAR = datetime.date.today().year
 
@@ -36,7 +38,7 @@ MASTER_DATA = (
     + [("Employment Type", "Full-time", {}), ("Designation", "Staff", {}), ("Branch", "Kuwait HQ", {}),
        ("Fiscal Year", str(YEAR), {"year_start_date": f"{YEAR}-01-01", "year_end_date": f"{YEAR}-12-31"}),
        ("Holiday List", f"Sandbox Holidays {YEAR}", {"from_date": f"{YEAR}-01-01", "to_date": f"{YEAR}-12-31"}),
-       ("Department", f"Operations - {ABBR}", {"department_name": "Operations", "company": COMPANY})]
+       ("Department", f"Operations - {ABBR}", {"department_name": "Operations", "department_code": "OPS", "company": COMPANY})]
 )
 DEPARTMENT = f"Operations - {ABBR}"
 # The field that holds each doctype's name; any other doctype is named through `name`.
@@ -118,6 +120,11 @@ def step_settings(frappe):
         if frappe.conf.get(key) != value:
             frappe.installer.update_site_config(key, value, validate=False)
             changed += 1
+    for key, value in COMMON_SETTINGS.items():
+        if frappe.get_common_site_config().get(key) != value:
+            frappe.installer.update_site_config(key, value, validate=False,
+                                                site_config_path=os.path.join(frappe.local.sites_path, "common_site_config.json"))
+            changed += 1
     return changed
 
 
@@ -129,11 +136,23 @@ def step_test_user_and_employee(frappe):
                         "roles": [{"role": r} for r in TEST_ROLES]}).insert(ignore_permissions=True)
         made += 1
     if not frappe.db.exists("Employee", {"user_id": TEST_EMAIL}):
-        # ignore_mandatory: one_fm adds required Employee fields that a login/seed test has no use for.
-        frappe.get_doc({"doctype": "Employee", "first_name": "Baseline", "last_name": "Tester", "gender": "Male", "salutation": "Mr",
-                        "date_of_birth": "1990-01-01", "date_of_joining": f"{YEAR - 1}-01-01", "status": "Active", "company": COMPANY,
-                        "department": DEPARTMENT, "designation": "Staff", "branch": "Kuwait HQ", "employment_type": "Full-time",
-                        "user_id": TEST_EMAIL}).insert(ignore_permissions=True, ignore_mandatory=True)
+        # Inserted as a row, not through the controller: one_fm's Employee hooks read fields such as one_fm_fourth_name_in_arabic that
+        # exist only in production's database (the Custom Field fixtures are commented out in hooks.py), so insert() raises AttributeError.
+        employee = frappe.get_doc({"doctype": "Employee", "naming_series": "HR-EMP-", "first_name": "Baseline", "last_name": "Tester",
+                                   "gender": "Male", "salutation": "Mr", "date_of_birth": "1990-01-01",
+                                   "date_of_joining": f"{YEAR - 1}-01-01", "status": "Active", "company": COMPANY,
+                                   "department": DEPARTMENT, "designation": "Staff", "branch": "Kuwait HQ",
+                                   "employment_type": "Full-time", "user_id": TEST_EMAIL})
+        # On a baked site 9 Employee fields (custom_civil_id_assurance_level, ...) had no database column, so any Employee insert
+        # failed with "Unknown column". updatedb adds the missing columns and does nothing when there are none.
+        frappe.db.updatedb("Employee")
+        employee.set_new_name()
+        employee.db_insert()
+        made += 1
+    # After the Employee exists: on a baked site the Employee role was dropped from a user that had no Employee, and stays once it does.
+    absent = [r for r in TEST_ROLES if not frappe.db.exists("Has Role", {"parent": TEST_EMAIL, "role": r})]
+    if absent:
+        frappe.get_doc("User", TEST_EMAIL).add_roles(*absent)
         made += 1
     return made
 
@@ -147,6 +166,7 @@ def verify(frappe):
     missing = [f"{d} {n}" for d, n, _ in MASTER_DATA if not frappe.db.exists(d, n)]
     missing += [] if frappe.db.exists("Company", COMPANY) else [f"Company {COMPANY}"]
     missing += [f"setting {k}" for k, v in SETTINGS.items() if frappe.conf.get(k) != v]
+    missing += [f"common setting {k}" for k, v in COMMON_SETTINGS.items() if frappe.get_common_site_config().get(k) != v]
     missing += [] if frappe.db.exists("User", TEST_EMAIL) else [f"User {TEST_EMAIL}"]
     missing += [] if frappe.db.exists("Employee", {"user_id": TEST_EMAIL}) else ["Employee for the test user"]
     missing += [f"Workflow {w['workflow_name']}" for w in _collect_workflows(frappe) if not frappe.db.exists("Workflow", w["workflow_name"])]
@@ -186,6 +206,7 @@ def run(frappe, argv):
 
 def main(argv):
     import frappe  # only importable inside the bench virtualenv
+    import frappe.installer  # not loaded by `import frappe`; step_settings uses update_site_config
 
     frappe.init(site=SITE, sites_path=".")
     frappe.connect()

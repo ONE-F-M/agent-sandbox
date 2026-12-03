@@ -22,6 +22,12 @@ class FakeDoc:
     def __init__(self, db, data):
         self.db, self.data = db, data
 
+    def set_new_name(self):
+        pass
+
+    def db_insert(self):  # a bare row, no hooks: how the test Employee is made
+        self.insert()
+
     def insert(self, **_kw):
         doctype, name = self.data["doctype"], self.data.get("name") or self.data.get(bs.NAME_FIELD.get(self.data["doctype"], "name")) \
             or self.data.get("workflow_name") or self.data.get("email") or self.data.get("company_name")
@@ -35,7 +41,18 @@ class FakeDoc:
             if self.data["document_type"] == "Broken":
                 raise ValueError("document type has no such field")
         self.db.docs[(doctype, name)] = self.data
+        for row in self.data.get("roles", []):  # a User's roles are stored as Has Role rows
+            self.db.docs[("Has Role", f"{name}-{row['role']}")] = {"parent": name, "role": row["role"]}
         return self
+
+
+class FakeUser:
+    def __init__(self, db, email):
+        self.db, self.email = db, email
+
+    def add_roles(self, *roles):
+        for role in roles:
+            self.db.docs[("Has Role", f"{self.email}-{role}")] = {"parent": self.email, "role": role}
 
 
 class FakeDB:
@@ -50,14 +67,23 @@ class FakeDB:
     def commit(self): pass
     def rollback(self): pass
     def set_default(self, *_a): pass
+    def updatedb(self, *_a): pass
 
 
 class FakeFrappe:
     def __init__(self):
         self.db, self.conf, self.flags = FakeDB(), {}, types.SimpleNamespace()
-        self.installer = types.SimpleNamespace(update_site_config=lambda k, v, validate=False: self.conf.__setitem__(k, v))
+        self.common, self.local = {}, types.SimpleNamespace(sites_path=".")
+        # a path means common_site_config.json, like Frappe's own update_site_config
+        self.installer = types.SimpleNamespace(update_site_config=lambda k, v, validate=False, site_config_path=None: (
+            self.common if site_config_path else self.conf).__setitem__(k, v))
 
-    def get_doc(self, data):
+    def get_common_site_config(self):
+        return self.common
+
+    def get_doc(self, data, name=None):
+        if isinstance(data, str):  # get_doc("User", email)
+            return FakeUser(self.db, name)
         return FakeDoc(self.db, data)
 
     def get_installed_apps(self):
@@ -102,7 +128,9 @@ class TestBaseline(unittest.TestCase):
                     ("Designation", "Staff"), ("Branch", "Kuwait HQ"), ("User", bs.TEST_EMAIL), ("Warehouse Type", "Transit")]:
             self.assertIn(key, self.frappe.db.docs)
         self.assertTrue(self.frappe.db.exists("Employee", {"user_id": bs.TEST_EMAIL}))
-        self.assertEqual(self.frappe.conf["server_script_enabled"], True)
+        # Frappe v15 reads this flag from common_site_config.json only: in the site config it is ignored (ServerScriptNotEnabled).
+        self.assertEqual(self.frappe.common["server_script_enabled"], True)
+        self.assertNotIn("server_script_enabled", self.frappe.conf)
         before = dict(self.frappe.db.docs)
         self.assertEqual(self.run_mode("--expect-no-changes")[0], 0)
         self.assertEqual(self.frappe.db.docs, before)
@@ -119,8 +147,15 @@ class TestBaseline(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("BASELINE_STEP_FAILED workflows:", err)
         self.assertIn("WF Broken: ValueError", err)
-        self.assertEqual(self.frappe.conf["server_script_enabled"], True)  # the steps after it ran
+        self.assertEqual(self.frappe.common["server_script_enabled"], True)  # the steps after it ran
         self.assertIn(("User", bs.TEST_EMAIL), self.frappe.db.docs)
+
+    def test_a_role_dropped_from_the_test_user_is_added_back(self):
+        self.run_mode()
+        del self.frappe.db.docs[("Has Role", f"{bs.TEST_EMAIL}-Employee")]  # what happened on a baked site
+        self.assertEqual(self.run_mode()[0], 0)
+        self.assertIn(("Has Role", f"{bs.TEST_EMAIL}-Employee"), self.frappe.db.docs)
+        self.assertEqual(self.run_mode("--expect-no-changes")[0], 0)
 
     def test_expect_no_changes_fails_on_a_first_run(self):
         code, err = self.run_mode("--expect-no-changes")
