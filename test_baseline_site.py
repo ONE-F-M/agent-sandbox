@@ -136,6 +136,24 @@ class TestBaseline(unittest.TestCase):
         self.assertEqual(self.run_mode("--verify"), (0, ""))
 
 
+class TestEmailsStayMuted(unittest.TestCase):
+    """The sandbox must never send a real email: mute_emails has to stay in the baseline, be applied, and be checked by --verify."""
+
+    def test_mute_emails_is_a_baseline_setting_and_is_applied(self):
+        self.assertTrue(bs.SETTINGS.get("mute_emails"))
+        frappe = FakeFrappe()
+        with fake_one_fm(frappe, []), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            bs.run(frappe, [])
+        self.assertEqual(frappe.conf["mute_emails"], 1)
+
+    def test_verify_fails_when_mute_emails_is_off(self):
+        frappe = FakeFrappe()
+        with fake_one_fm(frappe, []), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            bs.run(frappe, [])
+            frappe.conf["mute_emails"] = 0
+            self.assertIn("setting mute_emails", bs.verify(frappe))
+
+
 class TestBakeWiring(unittest.TestCase):
     def test_bake_runs_apply_then_idempotency_then_verify_and_fails_the_bake(self):
         bake = (HERE / "bake_image.sh").read_text()
