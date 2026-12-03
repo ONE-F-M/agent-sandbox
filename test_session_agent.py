@@ -1295,12 +1295,12 @@ class TestSpecs(TestingAgentCase):
         os.makedirs(stub, exist_ok=True)
         out = os.path.join(self.run_dir, "out-head", "artifacts", "ac1-x")
         with open(os.path.join(stub, "index.js"), "w") as fh:
-            fh.write("exports.test = { info: () => ({ outputDir: %r, startTime: new Date(Date.now() - 2000) }) };" % out)
+            fh.write("const info = { outputDir: %r }; exports.test = { info: () => info, beforeEach(fn) { fn({ page: {} }, info); } };" % out)
         result = self._node(self.STUB_PAGE + """
             const waits = []; const shown = [];
             page.waitForTimeout = async (ms) => waits.push(ms);
             page.evaluate = async (fn, msg) => { shown.push(msg || 'removed'); };
-            h.assertStep(page, 'ac1.2', 'the Save button is disabled').then(() => console.log(JSON.stringify({ waits, shown })));
+            const wait = new Promise((r) => setTimeout(r, 2000)); wait.then(() => h.assertStep(page, 'ac1.2', 'the Save button is disabled')).then(() => console.log(JSON.stringify({ waits, shown })));
         """)
         self.assertEqual(result.returncode, 0, result.stderr)
         printed = json.loads(result.stdout)
