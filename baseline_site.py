@@ -1,0 +1,200 @@
+"""Baseline data for the sandbox site (WI-005122). Run once at bake time, inside the bench virtualenv:
+
+    cd /home/frappe/frappe-bench/sites && ../env/bin/python /home/frappe/baseline_site.py [--verify | --expect-no-changes]
+
+A fresh site only had `migrate` run on it, so seed_docs failed on missing Link targets, create_workflows lost workflows to missing roles
+and email templates (it logs the error and moves on), and Server Scripts raised ServerScriptNotEnabled. This creates what the Testing
+Agent needs: master data, the roles and email templates the workflows name, every workflow, the site settings and a test user + employee.
+
+Every step is get-or-create, so a second run creates nothing. A step that fails is named on stderr and the exit code is 1; the other
+steps still run so one bake shows every problem. --verify only checks. --expect-no-changes applies, and fails if anything was created
+(the bake runs it as the second pass, which proves the first one is idempotent).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import json
+import os
+import sys
+import traceback
+
+SITE = os.environ.get("SANDBOX_SITE", "sandbox")
+COMPANY, ABBR = "One Facilities Management", "ONEFM"  # same company prepare_site makes, so it finds this one
+TEST_EMAIL = "baseline.tester@sandbox.test"
+TEST_PASSWORD = os.environ.get("BASELINE_TEST_PASSWORD", "Sandbox-Baseline-1")  # a sandbox-only test credential
+TEST_ROLES = ["System Manager", "HR Manager", "HR User", "Employee"]
+SETTINGS = {"server_script_enabled": True, "mute_emails": 1, "allow_tests": True}
+WORKFLOW_APPS = [("one_fm", "one_fm.setup.workflow"), ("frappe_agile", "frappe_agile.setup.workflow")]
+YEAR = datetime.date.today().year
+
+# (doctype, name, other fields). The Company step runs first: Department and Employee point at it.
+MASTER_DATA = (
+    [("Gender", g, {}) for g in ("Male", "Female")]
+    + [("Salutation", s, {}) for s in ("Mr", "Ms", "Mrs")]
+    + [("Employment Type", "Full-time", {}), ("Designation", "Staff", {}), ("Branch", "Kuwait HQ", {}),
+       ("Fiscal Year", str(YEAR), {"year_start_date": f"{YEAR}-01-01", "year_end_date": f"{YEAR}-12-31"}),
+       ("Holiday List", f"Sandbox Holidays {YEAR}", {"from_date": f"{YEAR}-01-01", "to_date": f"{YEAR}-12-31"}),
+       ("Department", f"Operations - {ABBR}", {"department_name": "Operations", "company": COMPANY})]
+)
+DEPARTMENT = f"Operations - {ABBR}"
+# The field that holds each doctype's name; any other doctype is named through `name`.
+NAME_FIELD = {"Fiscal Year": "year", "Holiday List": "holiday_list_name", "Role": "role_name", "Gender": "gender", "Salutation": "salutation",
+              "Employment Type": "employee_type_name", "Designation": "designation_name", "Branch": "branch"}
+
+
+def _ensure(frappe, doctype, name, fields=None):
+    """Insert the document unless it exists. Returns 1 if created, else 0."""
+    if frappe.db.exists(doctype, name):
+        return 0
+    doc = {"doctype": doctype, **(fields or {})}
+    doc.setdefault(NAME_FIELD.get(doctype, "name"), name)
+    frappe.get_doc(doc).insert(ignore_permissions=True)
+    return 1
+
+
+def _collect_workflows(frappe):
+    """The workflow dicts each app's create_workflows() would create, without creating any: its create_workflow is swapped for a recorder."""
+    found, installed = [], frappe.get_installed_apps()
+    for app, module_name in WORKFLOW_APPS:
+        if app not in installed:
+            continue
+        module = __import__(module_name, fromlist=["create_workflows"])
+        original, module.create_workflow = module.create_workflow, found.append
+        try:
+            module.create_workflows()
+        finally:
+            module.create_workflow = original
+    return [w for w in found if isinstance(w, dict) and w.get("workflow_name")]
+
+
+def step_warehouse_type(frappe):
+    return _ensure(frappe, "Warehouse Type", "Transit")  # Company creation fails without it (see one_fm's after_install)
+
+
+def step_company(frappe):
+    if frappe.db.exists("Company", COMPANY):
+        return 0
+    frappe.flags.ignore_chart_of_accounts = True  # skips default accounts/warehouses, which hit a known one_fm Warehouse bug
+    frappe.get_doc({"doctype": "Company", "company_name": COMPANY, "abbr": ABBR, "default_currency": "KWD", "country": "Kuwait"}
+                   ).insert(ignore_permissions=True)
+    frappe.db.set_default("company", COMPANY)
+    return 1
+
+
+def step_master_data(frappe):
+    return sum(_ensure(frappe, d, n, f) for d, n, f in MASTER_DATA)
+
+
+def step_workflows(frappe):
+    """Roles and email templates first, then the apps' own create_workflows(); then every workflow is checked and a missing one is
+    re-inserted directly, so the real error is raised instead of being logged and lost."""
+    workflows = _collect_workflows(frappe)
+    roles = {r for w in workflows for r in [s.get("allow_edit") for s in w["states"]] + [t.get("allowed") for t in w["transitions"]] if r}
+    templates = {s["next_action_email_template"] for w in workflows for s in w["states"] if s.get("next_action_email_template")}
+    made = sum(_ensure(frappe, "Role", r, {"desk_access": 1}) for r in sorted(roles))
+    made += sum(_ensure(frappe, "Email Template", t, {"subject": t, "response": "<p>Sandbox placeholder.</p>"}) for t in sorted(templates))
+    before = {w["workflow_name"] for w in workflows if frappe.db.exists("Workflow", w["workflow_name"])}
+    installed = frappe.get_installed_apps()
+    for app, module_name in WORKFLOW_APPS:
+        if app in installed:
+            __import__(module_name, fromlist=["create_workflows"]).create_workflows()
+    errors = []
+    for w in workflows:
+        if not frappe.db.exists("Workflow", w["workflow_name"]):
+            try:
+                frappe.get_doc(w).insert(ignore_permissions=True)
+            except Exception as exc:  # noqa: BLE001 - reported with the workflow name below
+                errors.append(f"{w['workflow_name']}: {type(exc).__name__}: {str(exc)[:200]}")
+    if errors:
+        raise RuntimeError(f"{len(errors)} of {len(workflows)} workflows could not be created: " + "; ".join(errors))
+    return made + len({w["workflow_name"] for w in workflows} - before)
+
+
+def step_settings(frappe):
+    changed = 0
+    for key, value in SETTINGS.items():
+        if frappe.conf.get(key) != value:
+            frappe.installer.update_site_config(key, value, validate=False)
+            changed += 1
+    return changed
+
+
+def step_test_user_and_employee(frappe):
+    made = sum(_ensure(frappe, "Role", r, {"desk_access": 1}) for r in TEST_ROLES)
+    if not frappe.db.exists("User", TEST_EMAIL):
+        frappe.get_doc({"doctype": "User", "email": TEST_EMAIL, "first_name": "Baseline", "last_name": "Tester", "enabled": 1,
+                        "send_welcome_email": 0, "user_type": "System User", "new_password": TEST_PASSWORD,
+                        "roles": [{"role": r} for r in TEST_ROLES]}).insert(ignore_permissions=True)
+        made += 1
+    if not frappe.db.exists("Employee", {"user_id": TEST_EMAIL}):
+        # ignore_mandatory: one_fm adds required Employee fields that a login/seed test has no use for.
+        frappe.get_doc({"doctype": "Employee", "first_name": "Baseline", "last_name": "Tester", "gender": "Male", "salutation": "Mr",
+                        "date_of_birth": "1990-01-01", "date_of_joining": f"{YEAR - 1}-01-01", "status": "Active", "company": COMPANY,
+                        "department": DEPARTMENT, "designation": "Staff", "branch": "Kuwait HQ", "employment_type": "Full-time",
+                        "user_id": TEST_EMAIL}).insert(ignore_permissions=True, ignore_mandatory=True)
+        made += 1
+    return made
+
+
+STEPS = [("warehouse_type", step_warehouse_type), ("company", step_company), ("master_data", step_master_data),
+         ("workflows", step_workflows), ("settings", step_settings), ("test_user_and_employee", step_test_user_and_employee)]
+
+
+def verify(frappe):
+    """Everything the baseline makes, as a list of what is missing."""
+    missing = [f"{d} {n}" for d, n, _ in MASTER_DATA if not frappe.db.exists(d, n)]
+    missing += [] if frappe.db.exists("Company", COMPANY) else [f"Company {COMPANY}"]
+    missing += [f"setting {k}" for k, v in SETTINGS.items() if frappe.conf.get(k) != v]
+    missing += [] if frappe.db.exists("User", TEST_EMAIL) else [f"User {TEST_EMAIL}"]
+    missing += [] if frappe.db.exists("Employee", {"user_id": TEST_EMAIL}) else ["Employee for the test user"]
+    missing += [f"Workflow {w['workflow_name']}" for w in _collect_workflows(frappe) if not frappe.db.exists("Workflow", w["workflow_name"])]
+    return missing
+
+
+def apply(frappe):
+    """Run every step; returns ({step: created count}, [(step, error)]). A failed step is rolled back and the rest still run."""
+    created, failures = {}, []
+    for name, step in STEPS:
+        try:
+            created[name] = step(frappe)
+            frappe.db.commit()
+        except Exception as exc:  # noqa: BLE001 - every failure is reported by step name
+            with contextlib.suppress(Exception):
+                frappe.db.rollback()
+            failures.append((name, f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}"))
+    return created, failures
+
+
+def run(frappe, argv):
+    """The exit code for the mode in argv; reports on stdout (one BASELINE_JSON line) and stderr (one line per problem)."""
+    if "--verify" in argv:
+        missing = verify(frappe)
+        for item in missing:
+            print(f"BASELINE_MISSING {item}", file=sys.stderr)
+        print("BASELINE_JSON=" + json.dumps({"verified": not missing, "missing": missing}))
+        return 1 if missing else 0
+    created, failures = apply(frappe)
+    if "--expect-no-changes" in argv:
+        failures += [(n, f"created {c} on a second run: not idempotent") for n, c in created.items() if c]
+    for name, error in failures:
+        print(f"BASELINE_STEP_FAILED {name}: {error}", file=sys.stderr)
+    print("BASELINE_JSON=" + json.dumps({"created": created, "failed": [n for n, _ in failures]}))
+    return 1 if failures else 0
+
+
+def main(argv):
+    import frappe  # only importable inside the bench virtualenv
+
+    frappe.init(site=SITE, sites_path=".")
+    frappe.connect()
+    try:
+        frappe.set_user("Administrator")
+        return run(frappe, argv)
+    finally:
+        frappe.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
