@@ -1,0 +1,149 @@
+"""Tests for baseline_site.py with an in-memory stand-in for frappe (no bench, no Docker).
+Run with: python3 -m unittest test_baseline_site -v
+
+The check on a freshly baked site is the bake's own: bake_image.sh runs `baseline_site.py`, then `--expect-no-changes`, then `--verify`
+inside the container, and fails the bake if any of them exits non-zero. TestBakeWiring pins that wiring.
+"""
+
+import contextlib
+import io
+import pathlib
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+import baseline_site as bs
+
+HERE = pathlib.Path(__file__).parent
+
+
+class FakeDoc:
+    def __init__(self, db, data):
+        self.db, self.data = db, data
+
+    def insert(self, **_kw):
+        doctype, name = self.data["doctype"], self.data.get("name") or self.data.get(bs.NAME_FIELD.get(self.data["doctype"], "name")) \
+            or self.data.get("workflow_name") or self.data.get("email") or self.data.get("company_name")
+        if doctype == "Workflow":  # like Frappe: every role and email template the workflow names must exist
+            for role in [s["allow_edit"] for s in self.data["states"]] + [t["allowed"] for t in self.data["transitions"]]:
+                if ("Role", role) not in self.db.docs:
+                    raise LookupError(f"Could not find Role: {role}")
+            for s in self.data["states"]:
+                if s.get("next_action_email_template") and ("Email Template", s["next_action_email_template"]) not in self.db.docs:
+                    raise LookupError(f"Could not find Email Template: {s['next_action_email_template']}")
+            if self.data["document_type"] == "Broken":
+                raise ValueError("document type has no such field")
+        self.db.docs[(doctype, name)] = self.data
+        return self
+
+
+class FakeDB:
+    def __init__(self):
+        self.docs = {}
+
+    def exists(self, doctype, name):
+        if isinstance(name, dict):
+            return any(d == doctype and all(v.get(k) == x for k, x in name.items()) for (d, _), v in self.docs.items())
+        return (doctype, name) in self.docs
+
+    def commit(self): pass
+    def rollback(self): pass
+    def set_default(self, *_a): pass
+
+
+class FakeFrappe:
+    def __init__(self):
+        self.db, self.conf, self.flags = FakeDB(), {}, types.SimpleNamespace()
+        self.installer = types.SimpleNamespace(update_site_config=lambda k, v, validate=False: self.conf.__setitem__(k, v))
+
+    def get_doc(self, data):
+        return FakeDoc(self.db, data)
+
+    def get_installed_apps(self):
+        return ["frappe", "one_fm"]
+
+
+def _workflow(name, role, template=None, document_type="Employee"):
+    state = {"state": "Draft", "allow_edit": role, **({"next_action_email_template": template} if template else {})}
+    return {"doctype": "Workflow", "workflow_name": name, "document_type": document_type, "states": [state],
+            "transitions": [{"state": "Draft", "action": "Go", "next_state": "Draft", "allowed": role}]}
+
+
+@contextlib.contextmanager
+def fake_one_fm(frappe, workflows):
+    """A one_fm whose create_workflow swallows errors the way the real one does (it logs and moves on)."""
+    module = types.ModuleType("one_fm.setup.workflow")
+
+    def create_workflow(wf):
+        with contextlib.suppress(Exception):
+            frappe.get_doc(wf).insert()
+
+    module.create_workflow = create_workflow
+    module.create_workflows = lambda: [module.create_workflow(w) for w in workflows]
+    mods = {"one_fm": types.ModuleType("one_fm"), "one_fm.setup": types.ModuleType("one_fm.setup"), "one_fm.setup.workflow": module}
+    with patch.dict(sys.modules, mods):
+        yield
+
+
+class TestBaseline(unittest.TestCase):
+    def setUp(self):
+        self.frappe = FakeFrappe()
+        self.workflows = [_workflow("WF A", "Fake Role A", "Fake Template"), _workflow("WF B", "Fake Role B")]
+
+    def run_mode(self, *argv):
+        err = io.StringIO()
+        with fake_one_fm(self.frappe, self.workflows), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            return bs.run(self.frappe, list(argv)), err.getvalue()
+
+    def test_creates_the_baseline_and_a_second_run_creates_nothing(self):
+        self.assertEqual(self.run_mode()[0], 0)
+        for key in [("Gender", "Male"), ("Salutation", "Mr"), ("Company", bs.COMPANY), ("Department", bs.DEPARTMENT),
+                    ("Designation", "Staff"), ("Branch", "Kuwait HQ"), ("User", bs.TEST_EMAIL), ("Warehouse Type", "Transit")]:
+            self.assertIn(key, self.frappe.db.docs)
+        self.assertTrue(self.frappe.db.exists("Employee", {"user_id": bs.TEST_EMAIL}))
+        self.assertEqual(self.frappe.conf["server_script_enabled"], True)
+        before = dict(self.frappe.db.docs)
+        self.assertEqual(self.run_mode("--expect-no-changes")[0], 0)
+        self.assertEqual(self.frappe.db.docs, before)
+
+    def test_workflows_need_their_roles_and_email_templates_first(self):
+        self.assertEqual(self.run_mode()[0], 0)
+        self.assertIn(("Role", "Fake Role A"), self.frappe.db.docs)
+        self.assertIn(("Email Template", "Fake Template"), self.frappe.db.docs)
+        self.assertTrue(all(("Workflow", w["workflow_name"]) in self.frappe.db.docs for w in self.workflows))
+
+    def test_a_failing_step_is_named_and_the_other_steps_still_run(self):
+        self.workflows.append(_workflow("WF Broken", "Fake Role A", document_type="Broken"))
+        code, err = self.run_mode()
+        self.assertEqual(code, 1)
+        self.assertIn("BASELINE_STEP_FAILED workflows:", err)
+        self.assertIn("WF Broken: ValueError", err)
+        self.assertEqual(self.frappe.conf["server_script_enabled"], True)  # the steps after it ran
+        self.assertIn(("User", bs.TEST_EMAIL), self.frappe.db.docs)
+
+    def test_expect_no_changes_fails_on_a_first_run(self):
+        code, err = self.run_mode("--expect-no-changes")
+        self.assertEqual(code, 1)
+        self.assertIn("not idempotent", err)
+
+    def test_verify_lists_what_is_missing_then_passes_after_apply(self):
+        code, err = self.run_mode("--verify")
+        self.assertEqual(code, 1)
+        self.assertIn("BASELINE_MISSING Gender Male", err)
+        self.assertIn("BASELINE_MISSING Workflow WF A", err)
+        self.run_mode()
+        self.assertEqual(self.run_mode("--verify"), (0, ""))
+
+
+class TestBakeWiring(unittest.TestCase):
+    def test_bake_runs_apply_then_idempotency_then_verify_and_fails_the_bake(self):
+        bake = (HERE / "bake_image.sh").read_text()
+        for flag in ("baseline_site.py", "--expect-no-changes", "--verify"):
+            self.assertIn(flag, bake)
+        self.assertLess(bake.index("baseline_site.py"), bake.index("run_smoke.sh"))
+        self.assertIn("baseline_site.py", (HERE / "Dockerfile.frappe_runtime").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -132,6 +132,20 @@ done
 echo ""
 echo "Stage 3 — Site initialization: $((SECONDS - T))s"
 
+# Stage 3a — baseline data (WI-005122): master data, workflows (with their roles and email templates), site settings, a test
+# user and employee. Run three times on purpose: apply, apply again (must create nothing: proves it is idempotent), verify.
+# Any non-zero exit names the failed step on stderr and fails the bake, so a baseline that is missing something is never committed.
+T=$SECONDS
+for MODE in "" "--expect-no-changes" "--verify"; do
+    if ! docker exec -u frappe -w /home/frappe/frappe-bench/sites $CONTAINER_NAME \
+        /home/frappe/frappe-bench/env/bin/python /home/frappe/baseline_site.py $MODE; then
+        echo "Error: baseline_site.py ${MODE:-apply} failed (step names are above)."
+        docker stop $CONTAINER_NAME
+        exit 1
+    fi
+done
+echo "Stage 3a — Baseline data: $((SECONDS - T))s"
+
 # Stage 3b — browser smoke (WI-004006 AC4): serve the just-created site with
 # `bench serve`, open /login in Chromium, record a WebM. Fails the bake on error.
 T=$SECONDS
