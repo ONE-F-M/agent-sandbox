@@ -1290,6 +1290,27 @@ class TestSpecs(TestingAgentCase):
           evaluate: async () => calls.push(['blur-active']) };
     """
 
+    def test_assert_step_shows_a_caption_holds_it_and_records_the_assertion_next_to_the_video(self):
+        stub = os.path.join(self.run_dir, "node_modules", "@playwright", "test")
+        os.makedirs(stub, exist_ok=True)
+        out = os.path.join(self.run_dir, "out-head", "artifacts", "ac1-x")
+        with open(os.path.join(stub, "index.js"), "w") as fh:
+            fh.write("exports.test = { info: () => ({ outputDir: %r, startTime: new Date(Date.now() - 2000) }) };" % out)
+        result = self._node(self.STUB_PAGE + """
+            const waits = []; const shown = [];
+            page.waitForTimeout = async (ms) => waits.push(ms);
+            page.evaluate = async (fn, msg) => { shown.push(msg || 'removed'); };
+            h.assertStep(page, 'ac1.2', 'the Save button is disabled').then(() => console.log(JSON.stringify({ waits, shown })));
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        printed = json.loads(result.stdout)
+        self.assertEqual(printed["waits"], [1500])  # the caption is held for 1.5 s
+        self.assertEqual(printed["shown"], ["ac1.2: the Save button is disabled", "removed"])
+        rows = json.load(open(os.path.join(out, "assertions.json")))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["criterion"], rows[0]["assertion"]), ("AC1", "ac1.2: the Save button is disabled"))
+        self.assertAlmostEqual(rows[0]["t_start"], 2.0, delta=0.5)
+
     def test_the_frappe_helper_file_is_written_into_every_run_folder_and_cannot_be_replaced_by_a_spec(self):
         self.write()
         self.report = pw_report(("ac1.spec.js", "AC1", "desktop", "expected", [("passed", None, None)]))
@@ -1306,7 +1327,7 @@ class TestSpecs(TestingAgentCase):
     def test_the_helper_is_valid_javascript_that_loads_without_playwright_and_exports_the_documented_functions(self):
         run = self._node("const h = require('./frappe-helpers'); console.log(Object.keys(h).sort().join(','))")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.strip(), "field,fillField,fillLink,loginAs,openForm,openList,saveForm,waitForDialog,waitForFrappeIdle,waitForPaint")
+        self.assertEqual(run.stdout.strip(), "assertStep,field,fillField,fillLink,loginAs,openForm,openList,saveForm,waitForDialog,waitForFrappeIdle,waitForPaint")
 
     def test_login_posts_to_the_api_with_the_password_from_the_environment_and_a_refusal_never_shows_it(self):
         run = self._node(self.STUB_PAGE + "(async () => { await h.loginAs(page, 'a@b.test'); console.log(JSON.stringify(calls)); })();")
@@ -1437,6 +1458,46 @@ class TestUploadVideos(TestingAgentCase):
         self.assertEqual([call["body"] for call in self.http if call["method"] == "POST"], [b"w" * 600, b"w" * 700, b"w" * 800])
         self.assertEqual(self.left(), [])  # the skipped video is deleted with the others, so nothing lingers in the container
 
+    def record(self, results, index, *rows):
+        """assertions.json next to the video of results[index], as assertStep leaves it: rows are (criterion, text, t_start)."""
+        with open(os.path.join(os.path.dirname(results[index]["video"]), "assertions.json"), "w") as fh:
+            json.dump([{"criterion": c, "assertion": t, "t_start": at} for c, t, at in rows], fh)
+
+    def test_the_video_whose_spec_passed_with_a_recorded_ui_assertion_wins_over_a_longer_one(self):
+        results = self.make_videos([("AC1", "desktop", 500), ("AC1", "desktop", 800)])
+        for entry, ms in zip(results, (2300, 9000)):
+            entry["duration_ms"] = ms
+        with open(os.path.join(self.run_dir, "results-head.json"), "w") as fh:
+            json.dump(results, fh)
+        self.record(results, 0, ("AC1", "AC1.1: the row is shown", 3.5))
+        result = self.upload()
+        self.assertEqual(self.http[1]["body"], b"w" * 500)  # the short one that shows the check, not the longer page flow
+        self.assertEqual(result["uploads"][0]["check"], {"kind": "ui", "assertions": [{"assertion": "AC1.1: the row is shown", "t_start": 3.5}]})
+        self.assertEqual(result["checks"]["AC1"]["kind"], "ui")
+
+    def test_a_failed_spec_with_a_recorded_assertion_does_not_win_and_length_breaks_a_tie(self):
+        results = self.make_videos([("AC1", "desktop", 500), ("AC1", "desktop", 800), ("AC1", "desktop", 900)])
+        for entry, ms in zip(results, (9000, 2000, 3000)):
+            entry["duration_ms"] = ms
+        results[0]["status"] = "failed"
+        with open(os.path.join(self.run_dir, "results-head.json"), "w") as fh:
+            json.dump(results, fh)
+        self.record(results, 0, ("AC1", "AC1.1: a", 1.0))
+        self.record(results, 1, ("AC1", "AC1.1: a", 1.0))
+        self.record(results, 2, ("AC1", "AC1.1: a", 1.0))
+        self.upload()
+        self.assertEqual(self.http[1]["body"], b"w" * 900)  # both passing ones show it: the longer of the two
+
+    def test_a_recorded_ui_assertion_makes_an_api_tagged_criterion_a_ui_one_and_api_only_says_so_in_checks(self):
+        results = self.make_videos([("AC1", "desktop", 500), ("AC2", "desktop", 600)])
+        self.write_spec_file("ac1.spec.js", "AC1.1: one (server, REST)")
+        self.write_spec_file("ac2.spec.js", "AC2.1: two (server, REST)")
+        self.record(results, 0, ("AC1", "AC1.1: one", 2.0))
+        self.assertEqual(srv._api_only_criteria(self.run_dir), {"AC2"})  # ACn.m lines are read like ACn lines
+        result = self.upload()
+        self.assertEqual([u["criterion"] for u in result["uploads"]], ["AC1"])
+        self.assertEqual(result["checks"]["AC2"], {"kind": "api", "assertions": []})  # no video for it, and the comment can say why
+
     def test_when_every_criterion_was_checked_through_the_api_nothing_is_uploaded_and_that_is_not_an_error(self):
         self.make_videos([("AC1", "desktop", 500), ("AC2", "desktop", 600)])
         self.write_spec_file("ac1.spec.js", "AC1: one (server, REST)")
@@ -1444,6 +1505,7 @@ class TestUploadVideos(TestingAgentCase):
         result = self.upload()
         self.assertEqual((result["status"], result["path"], result["uploads"], result["deleted"]), ("videos_uploaded", "none", [], 2))
         self.assertIn("checked through the API", result["note"])
+        self.assertEqual(result["checks"], {"AC1": {"kind": "api", "assertions": []}, "AC2": {"kind": "api", "assertions": []}})
         self.assertEqual(self.http, [])  # no GitHub call at all
         self.assertEqual(self.left(), [])
 

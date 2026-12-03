@@ -1148,7 +1148,35 @@ async function saveForm(page) {
   await waitForFrappeIdle(page);
 }
 
-module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm };
+// Show what is about to be checked, hold it, and record it. Call it right before each UI assertion:
+//   await h.assertStep(page, 'AC1.2', 'the Save button is disabled when the name is empty');
+// The caption is drawn on the page so the video shows it for about 1.5 seconds; {criterion, assertion, t_start} (seconds into the
+// video, to within a second) is appended to assertions.json in the test's output folder, next to its video.
+const CAPTION_MS = 1500;
+async function assertStep(page, id, text) {
+  const info = require('@playwright/test').test.info();
+  const t_start = Math.round((Date.now() - info.startTime.getTime()) / 100) / 10;
+  await page.evaluate((message) => {
+    const old = document.getElementById('sandbox-assert-caption');
+    if (old) old.remove();
+    const box = document.createElement('div');
+    box.id = 'sandbox-assert-caption';
+    box.textContent = message;
+    box.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;padding:14px 20px;background:#111;color:#fff;font:600 18px sans-serif;text-align:center;';
+    document.body.appendChild(box);
+  }, String(id) + ': ' + String(text)).catch(() => {});
+  const file = require('path').join(info.outputDir, 'assertions.json');
+  const fs = require('fs');
+  let rows = [];
+  try { rows = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {}
+  rows.push({ criterion: String(id).split('.')[0].toUpperCase(), assertion: String(id) + ': ' + String(text), t_start });
+  fs.mkdirSync(info.outputDir, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(rows));
+  await page.waitForTimeout(CAPTION_MS);
+  await page.evaluate(() => { const b = document.getElementById('sandbox-assert-caption'); if (b) b.remove(); }).catch(() => {});
+}
+
+module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep };
 """
 
 
@@ -1716,7 +1744,7 @@ def _asset_url(answer):
     return None
 
 
-_ASSERT_LINE = re.compile(r"//\s*ASSERT\s+(AC\s*\d+)\s*:\s*(.+)", re.I)
+_ASSERT_LINE = re.compile(r"//\s*ASSERT\s+(AC\s*\d+)(?:\.\d+)?\s*:\s*(.+)", re.I)  # ACn: or ACn.m:
 
 
 def _api_only_criteria(run_dir):
@@ -1738,26 +1766,66 @@ def _api_only_criteria(run_dir):
             continue
         for found in _ASSERT_LINE.finditer(text):
             lines.setdefault(re.sub(r"\s+", "", found.group(1)).upper(), []).append(found.group(2))
-    return {key for key, texts in lines.items() if not any("(ui" in text.lower() for text in texts)}
+    api = {key for key, texts in lines.items() if not any("(ui" in text.lower() for text in texts)}
+    return {key for key in api if not _has_recorded_assertion(run_dir, key)}  # assertStep proves a UI check whatever the tag says
+
+
+def _recorded_assertions(video, criterion):
+    """The assertions the spec's assertStep calls recorded for this criterion, from assertions.json next to the video."""
+    try:
+        with open(os.path.join(os.path.dirname(video), "assertions.json")) as fh:
+            rows = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return [r for r in rows if isinstance(r, dict) and str(r.get("criterion", "")).upper() == str(criterion).upper()]
+
+
+def _has_recorded_assertion(run_dir, criterion):
+    try:
+        with open(os.path.join(run_dir, "results-head.json")) as fh:
+            results = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return any(r.get("video") and (r.get("criterion") or "").upper() == criterion and _recorded_assertions(r["video"], criterion) for r in results)
 
 
 def _videos_by_criterion(run_dir, with_api_only=False):
-    """criterion -> the video to send: the desktop run's, when it left one, and of those the longest. A criterion often has several
-    specs; the first one is usually the shortest check, so the video that shows the most work is the better evidence. A criterion
-    checked only through the API has none unless with_api_only is set. None when run_specs has not run."""
+    """criterion -> the video to send: the desktop run's, when it left one. The one whose spec passed with a UI assertion recorded for
+    the criterion (assertions.json) wins; length only breaks a tie, since the longer video is the likelier to show the work. A
+    criterion checked only through the API has none unless with_api_only is set. None when run_specs has not run."""
     try:
         with open(os.path.join(run_dir, "results-head.json")) as fh:
             results = json.load(fh)
     except (OSError, ValueError):
         return None
     skipped = set() if with_api_only else _api_only_criteria(run_dir)
+
+    def rank(r):
+        shown = r.get("status") in ("passed", "flaky") and bool(r.get("video") and _recorded_assertions(r["video"], r.get("criterion") or ""))
+        return (r.get("viewport") != "desktop", not shown, -(r.get("duration_ms") or 0))
+
     chosen = {}
-    for entry in sorted(results, key=lambda r: (r.get("viewport") != "desktop", -(r.get("duration_ms") or 0))):
+    for entry in sorted(results, key=rank):
         video = entry.get("video")
         key = entry.get("criterion") or entry.get("file")
         if key and key.upper() not in skipped and video and os.path.isfile(video) and os.path.getsize(video) > 0 and key not in chosen:
             chosen[key] = video
     return chosen
+
+
+def _checks(run_dir, videos):
+    """criterion -> how it was checked, for the PR comment: kind "ui" with each assertion's text and t_start in the video, or kind "api"
+    (no video) for a criterion checked only through the API."""
+    checks = {c: {"kind": "api", "assertions": []} for c in _api_only_criteria_in_results(run_dir)}
+    for criterion, path in videos.items():
+        rows = _recorded_assertions(path, criterion)
+        checks[criterion] = {"kind": "ui", "assertions": [{"assertion": r.get("assertion"), "t_start": r.get("t_start")} for r in rows]}
+    return checks
+
+
+def _api_only_criteria_in_results(run_dir):
+    every = _videos_by_criterion(run_dir, with_api_only=True) or {}
+    return sorted(set(every) - set(_videos_by_criterion(run_dir) or {}))
 
 
 def _delete_videos(run_dir):
@@ -1795,10 +1863,12 @@ def upload_videos(target_app, args):
     videos = _videos_by_criterion(run_dir) if os.path.isdir(run_dir) else None
     if videos == {} and _videos_by_criterion(run_dir, with_api_only=True):
         # Every criterion that left a video was checked through the API: there is nothing worth filming, and that is not an error.
+        checks = _checks(run_dir, {})  # before the videos go: it reads their results
         return {"status": "videos_uploaded", "run_id": run_id, "path": "none", "uploads": [], "deleted": _delete_videos(run_dir),
-                "note": "every criterion was checked through the API, so no video was sent"}
+                "checks": checks, "note": "every criterion was checked through the API, so no video was sent"}
     if not videos:
         return _failed("no_videos", "there are no videos for this run: call run_specs first, and check the specs recorded video")
+    checks = _checks(run_dir, videos)  # read before the videos (and their assertions.json) are deleted
     body = args.get("comment_body") if isinstance(args.get("comment_body"), str) and args.get("comment_body").strip() else _DEFAULT_COMMENT
 
     status, repository = _http("GET", f"{GITHUB_API}/repos/{repo}", token, timeout=60)
@@ -1816,7 +1886,7 @@ def upload_videos(target_app, args):
                 code, answer = _http("POST", f"{UPLOAD_HOST}/user-attachments/assets?{query}", token, data=fh,
                                      headers={"Content-Type": "application/octet-stream", "Content-Length": str(size)})
             if code in (200, 201) and _asset_url(answer):
-                uploads.append({"criterion": criterion, "url": _asset_url(answer)})
+                uploads.append({"criterion": criterion, "url": _asset_url(answer), "check": checks[criterion]})
             elif code in _REFUSED:
                 refused = True
                 break
@@ -1828,7 +1898,7 @@ def upload_videos(target_app, args):
         if not (refused or unreadable):
             if errors:
                 return _failed("upload", f"{len(errors)} of {len(videos)} videos did not upload", uploads=uploads, errors=errors, path="upload_endpoint")
-            return {"status": "videos_uploaded", "run_id": run_id, "path": "upload_endpoint", "uploads": uploads, "deleted": _delete_videos(run_dir)}
+            return {"status": "videos_uploaded", "run_id": run_id, "path": "upload_endpoint", "uploads": uploads, "checks": checks, "deleted": _delete_videos(run_dir)}
     elif status not in _REFUSED:
         return _failed("repository", f"could not look up {repo} on GitHub ({status})", detail=str(repository.get("message"))[:200].replace(token, "***"))
 
@@ -1839,7 +1909,7 @@ def upload_videos(target_app, args):
     url = next((w for w in (posted.stdout or "").split() if w.startswith("https://github.com/")), None)
     extra = {"upload_response_keys": unreadable} if unreadable else {}  # what the endpoint answered with, for the next fix
     return {"status": "videos_uploaded", "run_id": run_id, "path": "gh_pr_comment", "comment_url": url,
-            "criteria": sorted(videos), "deleted": _delete_videos(run_dir), **extra}
+            "criteria": sorted(videos), "checks": checks, "deleted": _delete_videos(run_dir), **extra}
 
 
 # --- Testing Agent: seed test data through the controllers --------------------------------------
