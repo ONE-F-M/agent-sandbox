@@ -1153,9 +1153,12 @@ async function saveForm(page) {
 // The caption is drawn on the page so the video shows it for about 1.5 seconds; {criterion, assertion, t_start} (seconds into the
 // video, to within a second) is appended to assertions.json in the test's output folder, next to its video.
 const CAPTION_MS = 1500;
+// The clock starts when the test's page exists, which is when the video starts, to within a fraction of a second.
+const started = new Map();
+try { require('@playwright/test').test.beforeEach(async ({ page }, info) => { started.set(info.outputDir, Date.now()); }); } catch (e) {}  // loads without Playwright too
 async function assertStep(page, id, text) {
   const info = require('@playwright/test').test.info();
-  const t_start = Math.round((Date.now() - info.startTime.getTime()) / 100) / 10;
+  const t_start = Math.round((Date.now() - (started.get(info.outputDir) || Date.now())) / 100) / 10;
   await page.evaluate((message) => {
     const old = document.getElementById('sandbox-assert-caption');
     if (old) old.remove();
