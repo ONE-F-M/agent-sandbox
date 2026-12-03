@@ -197,6 +197,13 @@ class TestBakeWiring(unittest.TestCase):
         self.assertLess(bake.index("baseline_site.py"), bake.index("run_smoke.sh"))
         self.assertIn("baseline_site.py", (HERE / "Dockerfile.frappe_runtime").read_text())
 
+    def test_code_only_bake_copies_and_applies_the_baseline_and_keeps_the_image_env(self):
+        bake = (HERE / "bake_image.sh").read_text()
+        code_only = bake[bake.index('if [ "${CODE_ONLY:-0}" = "1" ]'):bake.index("# ── Full Bake Flow")]
+        for needed in ("docker cp baseline_site.py", "run_baseline", "SKIP_SETUP=1", "ENV SKIP_SETUP=${ORIG_SKIP_SETUP}"):
+            self.assertIn(needed, code_only)
+        self.assertLess(code_only.index("run_baseline"), code_only.index("docker commit --change"))  # a failed baseline never gets committed
+
 
 if __name__ == "__main__":
     unittest.main()
