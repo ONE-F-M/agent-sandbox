@@ -20,7 +20,7 @@ HERE = pathlib.Path(__file__).parent
 
 class FakeDoc:
     def __init__(self, db, data):
-        self.db, self.data = db, data
+        self.db, self.data, self.flags = db, data, types.SimpleNamespace()
 
     def set_new_name(self):
         pass
@@ -30,7 +30,8 @@ class FakeDoc:
 
     def insert(self, **_kw):
         doctype, name = self.data["doctype"], self.data.get("name") or self.data.get(bs.NAME_FIELD.get(self.data["doctype"], "name")) \
-            or self.data.get("workflow_name") or self.data.get("email") or self.data.get("company_name")
+            or self.data.get("workflow_name") or self.data.get("email") or self.data.get("company_name") \
+            or (f"{self.data['dt']}-{self.data['fieldname']}" if self.data["doctype"] == "Custom Field" else None)
         if doctype == "Workflow":  # like Frappe: every role and email template the workflow names must exist
             for role in [s["allow_edit"] for s in self.data["states"]] + [t["allowed"] for t in self.data["transitions"]]:
                 if ("Role", role) not in self.db.docs:
@@ -107,7 +108,10 @@ def fake_one_fm(frappe, workflows):
 
     module.create_workflow = create_workflow
     module.create_workflows = lambda: [module.create_workflow(w) for w in workflows]
-    mods = {"one_fm": types.ModuleType("one_fm"), "one_fm.setup": types.ModuleType("one_fm.setup"), "one_fm.setup.workflow": module}
+    fields = types.ModuleType("one_fm.setup.custom_field")  # Employee.project is one of the fields one_fm defines but the install loses
+    fields.get_custom_fields = lambda: {"Employee": [{"fieldname": "project", "fieldtype": "Link"}, {"fieldname": "iban", "fieldtype": "Data"}]}
+    mods = {"one_fm": types.ModuleType("one_fm"), "one_fm.setup": types.ModuleType("one_fm.setup"), "one_fm.setup.workflow": module,
+            "one_fm.setup.custom_field": fields}
     with patch.dict(sys.modules, mods):
         yield
 
@@ -156,6 +160,14 @@ class TestBaseline(unittest.TestCase):
         self.assertEqual(self.run_mode()[0], 0)
         self.assertIn(("Has Role", f"{bs.TEST_EMAIL}-Employee"), self.frappe.db.docs)
         self.assertEqual(self.run_mode("--expect-no-changes")[0], 0)
+
+    def test_missing_one_fm_custom_fields_are_created_and_checked(self):
+        self.assertIn("2 one_fm custom fields", self.run_mode("--verify")[1])
+        self.assertEqual(self.run_mode()[0], 0)
+        self.assertIn(("Custom Field", "Employee-project"), self.frappe.db.docs)
+        self.assertEqual(self.run_mode("--verify"), (0, ""))
+        del self.frappe.db.docs[("Custom Field", "Employee-iban")]
+        self.assertIn("1 one_fm custom fields (first: Employee.iban)", self.run_mode("--verify")[1])
 
     def test_expect_no_changes_fails_on_a_first_run(self):
         code, err = self.run_mode("--expect-no-changes")
