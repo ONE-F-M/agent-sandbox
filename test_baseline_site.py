@@ -183,6 +183,63 @@ class TestBaseline(unittest.TestCase):
         self.assertEqual(self.run_mode("--verify"), (0, ""))
 
 
+@contextlib.contextmanager
+def fake_processa(frappe, refuse=None):
+    """A processa whose baseline module records what bake asked of it, on a site where processa is installed."""
+    calls = []
+    module = types.ModuleType("processa.agents_sandbox.baseline")
+
+    def ensure(owner="Administrator"):
+        if refuse:
+            raise RuntimeError(refuse)
+        calls.append(owner)
+        frappe.db.docs[("AI Agent Configuration", "Sandbox Test Agent")] = {}
+        return 1
+
+    module.ensure, module.missing = ensure, lambda: [] if ("AI Agent Configuration", "Sandbox Test Agent") in frappe.db.docs else ["AI Agent Configuration Sandbox Test Agent"]
+    module.revalidation_result = lambda: {"passes": False, "errors": ["AI Model is disabled"], "lifecycle_status": "Draft"}
+    mods = {"processa": types.ModuleType("processa"), "processa.agents_sandbox": types.ModuleType("processa.agents_sandbox"),
+            "processa.agents_sandbox.baseline": module}
+    frappe.get_installed_apps = lambda: ["frappe", "one_fm", "processa"]
+    with patch.dict(sys.modules, mods):
+        yield calls
+
+
+class TestProcessaBaseline(unittest.TestCase):
+    def run_mode(self, frappe, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with fake_one_fm(frappe, []), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return bs.run(frappe, list(argv)), out.getvalue(), err.getvalue()
+
+    def test_the_step_runs_after_the_test_user_with_that_user_as_owner_and_prints_the_credential_check(self):
+        frappe = FakeFrappe()
+        with fake_processa(frappe) as calls:
+            code, out, _ = self.run_mode(frappe)
+        self.assertEqual((code, calls), (0, [bs.TEST_EMAIL]))
+        self.assertIn("BASELINE_NOTE agent credential check:", out)
+        self.assertLess([n for n, _ in bs.STEPS].index("test_user_and_employee"), [n for n, _ in bs.STEPS].index("processa_baseline"))
+
+    def test_verify_reports_the_missing_processa_records_and_passes_after_apply(self):
+        frappe = FakeFrappe()
+        with fake_processa(frappe):
+            self.assertIn("BASELINE_MISSING AI Agent Configuration Sandbox Test Agent", self.run_mode(frappe, "--verify")[2])
+            self.run_mode(frappe)
+            self.assertEqual(self.run_mode(frappe, "--verify")[0], 0)
+
+    def test_a_controller_refusal_fails_the_step_with_the_rule_and_the_rest_still_ran(self):
+        frappe = FakeFrappe()
+        with fake_processa(frappe, refuse="AI Model X was refused by its controller: An enabled model needs an API key."):
+            code, _, err = self.run_mode(frappe)
+        self.assertEqual(code, 1)
+        self.assertIn("BASELINE_STEP_FAILED processa_baseline:", err)
+        self.assertIn("needs an API key", err)
+
+    def test_a_site_without_processa_skips_the_step(self):
+        frappe = FakeFrappe()
+        self.assertEqual(self.run_mode(frappe)[0], 0)
+        self.assertEqual(self.run_mode(frappe, "--verify")[0], 0)
+
+
 class TestEmailsStayMuted(unittest.TestCase):
     """The sandbox must never send a real email: mute_emails has to stay in the baseline, be applied, and be checked by --verify."""
 
@@ -208,6 +265,17 @@ class TestBakeWiring(unittest.TestCase):
             self.assertIn(flag, bake)
         self.assertLess(bake.index("baseline_site.py"), bake.index("run_smoke.sh"))
         self.assertIn("baseline_site.py", (HERE / "Dockerfile.frappe_runtime").read_text())
+
+    def test_the_bake_checks_the_processa_records_on_the_baked_site(self):
+        """--verify runs in the bake after apply and fails it on a missing record; verify() includes Processa's list, so the records
+        must exist on the freshly baked site for the bake to commit. The step must come before the browser smoke."""
+        self.assertIn('"--verify"', (HERE / "bake_image.sh").read_text())
+        self.assertIn("baseline.missing()", (HERE / "baseline_site.py").read_text())
+
+    def test_the_stub_variable_is_set_in_the_sandbox_image_only(self):
+        self.assertIn("ENV SANDBOX_MODEL_STUB=1", (HERE / "Dockerfile.frappe_runtime").read_text())
+        for other in ("deploy.py", "entrypoint.sh", "dev_agent_server.py", "session_agent.py"):
+            self.assertNotIn("SANDBOX_MODEL_STUB", (HERE / other).read_text(), other)
 
     def test_code_only_bake_copies_and_applies_the_baseline_and_keeps_the_image_env(self):
         bake = (HERE / "bake_image.sh").read_text()

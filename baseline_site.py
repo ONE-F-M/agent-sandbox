@@ -1,4 +1,4 @@
-"""Baseline data for the sandbox site (WI-005122). Run once at bake time, inside the bench virtualenv:
+"""Baseline data for the sandbox site (WI-005122, WI-005137). Run once at bake time, inside the bench virtualenv:
 
     cd /home/frappe/frappe-bench/sites && ../env/bin/python /home/frappe/baseline_site.py [--verify | --expect-no-changes]
 
@@ -192,9 +192,31 @@ def step_test_user_and_employee(frappe):
     return made
 
 
+def _processa_baseline(frappe):
+    """Processa's own sandbox baseline module (names, ensure, missing, revalidation_result), or None when processa is not installed."""
+    if "processa" not in frappe.get_installed_apps():
+        return None
+    from processa.agents_sandbox import baseline
+
+    return baseline
+
+
+def step_processa_baseline(frappe):
+    """WI-005137: a test Process, a switched-off AI Model and an AI Agent Configuration, made by Processa's own module (it knows its
+    DocTypes' required fields). A refusal by a controller fails this step with the rule named; nothing is worked around. The agent is
+    left in Draft, so saving it does not run the credential check that would park it in Needs Attention; the result is printed."""
+    baseline = _processa_baseline(frappe)
+    if baseline is None:
+        return 0
+    made = baseline.ensure(owner=TEST_EMAIL)
+    print("BASELINE_NOTE agent credential check: " + json.dumps(baseline.revalidation_result()))
+    return made
+
+
 STEPS = [("warehouse_type", step_warehouse_type), ("company", step_company), ("custom_fields", step_custom_fields),
          ("master_data", step_master_data),
-         ("workflows", step_workflows), ("settings", step_settings), ("test_user_and_employee", step_test_user_and_employee)]
+         ("workflows", step_workflows), ("settings", step_settings), ("test_user_and_employee", step_test_user_and_employee),
+         ("processa_baseline", step_processa_baseline)]
 
 
 def verify(frappe):
@@ -207,6 +229,8 @@ def verify(frappe):
     missing += [f"{len(absent)} one_fm custom fields (first: {', '.join(absent[:3])})"] if absent else []
     missing += [] if frappe.db.exists("User", TEST_EMAIL) else [f"User {TEST_EMAIL}"]
     missing += [] if frappe.db.exists("Employee", {"user_id": TEST_EMAIL}) else ["Employee for the test user"]
+    baseline = _processa_baseline(frappe)
+    missing += baseline.missing() if baseline else []
     missing += [f"Workflow {w['workflow_name']}" for w in _collect_workflows(frappe) if not frappe.db.exists("Workflow", w["workflow_name"])]
     return missing
 

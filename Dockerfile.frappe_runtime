@@ -165,4 +165,8 @@ RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 COPY dev_agent_server.py session_agent.py baseline_site.py /home/frappe/
 RUN chown frappe:frappe /home/frappe/dev_agent_server.py /home/frappe/session_agent.py /home/frappe/baseline_site.py
 
+# WI-005137: Processa's model client answers with a fixed reply and never calls a provider. Set here, in the sandbox image only: nothing
+# on a Processa site can turn it on (processa_engine/agent_runtime/llm_stub.py reads this variable and nothing else).
+ENV SANDBOX_MODEL_STUB=1
+
 ENTRYPOINT ["/entrypoint.sh"]
