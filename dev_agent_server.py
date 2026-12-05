@@ -2176,22 +2176,14 @@ def _run_tests(target_app, base_branch=None):
         run = _run(f"cd {shlex.quote(app_dir)} && python3 -m unittest discover -s . -p 'test_*.py'", timeout=900)
         return run.returncode == 0, run.stdout[-4000:], run.stderr[-4000:], _extract_failing_tests(run.stdout, run.stderr)
 
-    # --skip-before-tests: erpnext's before_tests hook creates a default
-    # Company on any fresh site, which cascades into Warehouse creation and
-    # a genuine, pre-existing one_fm bug (before_insert_warehouse assumes a
-    # Custom Field — one_fm_project — that only exists as live, un-exported
-    # data, not a fixture) — crashing every test run on a fresh site
-    # regardless of what the actual change touches. Confirmed live: a real
-    # dispatch whose only change was adding a docstring to processa/utils.py
-    # still failed here. This is a workaround for that unrelated fixture
-    # gap, not a fix for it — one_fm's own bug is untouched and would still
-    # break a real Company/Warehouse creation anywhere else it happens.
+    # setup runs once in entrypoint.sh
     app_dir = f"{BENCH_DIR}/apps/{target_app}"
     changed = _changed_paths(target_app, base_branch)
     modules = _test_modules_for(app_dir, changed)
     node_tests = _node_tests_for(app_dir, changed)
     if not modules and not node_tests:
         return True, "No test file matches the changed files, so no tests ran.", "", []
+    header = "Test modules run: " + ", ".join([*modules[:_MAX_TEST_MODULES], *node_tests[:_MAX_TEST_MODULES]]) + "\n"
     passed, out, err = True, "", ""
     for module in modules[:_MAX_TEST_MODULES]:
         result = _run(
@@ -2209,7 +2201,7 @@ def _run_tests(target_app, base_branch=None):
         passed = passed and result.returncode == 0
         out += result.stdout[-4000:]
         err += result.stderr[-4000:]
-    stdout, stderr = out[-4000:], err[-4000:]
+    stdout, stderr = header + out[-max(4000 - len(header), 1000):], err[-4000:]
     failing = _extract_failing_tests(out, err)
     # bench run-tests exits 0 when a test raises an error, so a named failing test fails the run.
     return passed and not failing, stdout, stderr, failing
@@ -2535,6 +2527,7 @@ def _squash_and_push(target_app, head_branch, base_branch, files, title, github_
 def _open_pr(
     target_app, git_branch, work_item_description, files, github_token, correlation_id, agent_report,
     tests_passed=True, stderr_tail="", work_item_id=None, agent_name="Dev Agent", title=None, pr_type=None,
+    failing_tests=None, stdout="",
 ):
     """Create a branch off git_branch, commit every changed file via the
     Contents API, and open a PR. Returns (pr_url, None) on success or
@@ -2559,18 +2552,18 @@ def _open_pr(
     work_item_id = (work_item_id or "").strip()
     title = _pr_title(title, pr_type, work_item_id, work_item_description)
     file_list = "\n".join(f"- `{path}`" + (" (deleted)" if files[path] is None else "") for path in sorted(files))
-    if tests_passed:
-        testing_section = (
-            "The target app's real test suite passed in an isolated, disposable "
-            "sandbox before this PR was opened. Review as you would any other PR."
-        )
+    modules_line = next((line.strip() for line in (stdout or "").splitlines() if line.startswith("Test modules run:")), "")
+    if tests_passed and "no tests ran" in (stdout or ""):
+        testing_section = "No tests ran: no test file matches the changed files, so this change is not covered by a test run."
+    elif tests_passed:
+        testing_section = "Tests passed." + (f"\n\n{modules_line}" if modules_line else "")
     else:
+        failing_lines = "\n".join(f"- {name}" for name in (failing_tests or [])) or "- (no failing test name could be read from the output)"
         testing_section = (
-            "**⚠️ The target app's real test suite FAILED in the sandbox "
-            "for this change.** It's opened anyway so the diff isn't lost to a "
-            "failure that may be unrelated to it (a fresh-site fixture gap, for "
-            "example) — but treat this as unverified, not as a normal passing PR. "
-            "Confirm the failure's actual cause before merging.\n\n"
+            "Tests failed:\n\n"
+            f"{failing_lines}\n\n"
+            + (f"{modules_line}\n\n" if modules_line else "")
+            + "The pull request is opened anyway so the diff is not lost; treat it as unverified until the cause is confirmed.\n\n"
             f"```\n{(stderr_tail or '(no output captured)')[-3000:]}\n```"
         )
     work_item_line = f"Work Item: **{work_item_id}**\n\n" if work_item_id else ""
@@ -2937,13 +2930,14 @@ def _tool_open_pull_request(target_app, args, run_ctx):
     files = _collect_changed_files(target_app, run_ctx["git_branch"])
     if not files:
         return {"error": f"The working branch has no changes against {run_ctx['git_branch']}. Make an edit first, then open the pull request."}
-    passed, _stdout, stderr, failing_tests = _tests_for_tree(target_app, run_ctx["git_branch"])
+    passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, run_ctx["git_branch"])
     pr_url, pr_error = _open_pr(
         target_app, run_ctx["git_branch"], run_ctx["work_item_description"], files,
         run_ctx["github_token"], run_ctx["correlation_id"], summary,
         tests_passed=passed, stderr_tail=stderr, work_item_id=run_ctx.get("work_item_id"),
         agent_name=run_ctx.get("agent_name") or "Dev Agent",
         title=args.get("title"), pr_type=args.get("type"),
+        failing_tests=failing_tests, stdout=stdout,
     )
     if pr_url:
         return {"pr_url": pr_url, "tests_passed": passed, "failing_tests": failing_tests}
