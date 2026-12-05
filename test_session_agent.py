@@ -324,6 +324,7 @@ class TestRunCommand(SessionCase):
 
     def setUp(self):
         super().setUp()
+        self.session, _ = self._session()
         for name, text in (("frontend/package.json", "{}\n"), ("frontend/yarn.lock", "# old\n")):
             path = os.path.join(self.app, name)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -331,8 +332,6 @@ class TestRunCommand(SessionCase):
                 fh.write(text)
         git(self.app, "add", "-A")
         git(self.app, "commit", "-q", "-m", "yarn files")
-        git(self.app, "push", "-q", "origin", "HEAD:staging")
-        self.session, _ = self._session()
         self.spawned, self.output, self.rc, self.new_lock = [], "added 1 package\n", 0, "# new\n"
         patcher = patch.object(srv, "_spawn", side_effect=self._fake_spawn)
         patcher.start()
