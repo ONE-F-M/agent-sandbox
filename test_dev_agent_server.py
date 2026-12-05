@@ -2064,3 +2064,83 @@ class TestParseReport(unittest.TestCase):
         (entry,) = srv._parse_report(_report(("AC1: x", "expected", skip)))
         self.assertEqual(entry["status"], "passed")
         self.assertNotIn("reason", entry)
+
+
+_TEMPLATE = "## Describe your changes\n\n<!-- say what -->\n\n## Checklist\n\n- [ ] Tests added\n"
+_SANDBOX_ARGS = "Sandbox arguments - pass these EXACT values on every sandbox tool call: target_app: x"
+
+
+class TestPrBodyFollowsTheTemplate(unittest.TestCase):
+    def setUp(self):
+        self.bench_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.bench_dir, ignore_errors=True)
+        self.app_dir = os.path.join(self.bench_dir, "apps", "processa")
+        os.makedirs(self.app_dir)
+
+    def _write(self, rel_path, text):
+        path = os.path.join(self.app_dir, rel_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def _body(self, description="Fix the thing.", report="Changed a.py to fix it."):
+        sent = []
+
+        def fake_request(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "GET" and "/git/ref/heads/" in url:
+                return {"object": {"sha": "base-sha"}}
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/ONE-F-M/processa/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "BENCH_DIR", self.bench_dir), patch.object(
+            srv, "_repo_for_local_clone", return_value="ONE-F-M/processa"
+        ), patch.object(srv, "_github_request", side_effect=fake_request), patch.object(
+            srv, "_pending_paths", return_value={"a.py"}
+        ):
+            _, err = srv._open_pr(
+                "processa", "staging", description, {"a.py": "x"}, "gh-token", "corr-1", report,
+                work_item_id="WI-1",
+            )
+        self.assertIsNone(err)
+        return next(b for m, u, b in sent if m == "POST" and u.endswith("/pulls"))["body"]
+
+    def test_a_root_template_gives_its_headings_in_order_with_the_summary_under_describe(self):
+        self._write("pull_request_template.md", _TEMPLATE)
+        body = self._body()
+        self.assertLess(body.index("## Describe your changes"), body.index("## Checklist"))
+        self.assertLess(body.index("## Checklist"), body.index("## Files changed"))
+        self.assertLess(body.index("## Files changed"), body.index("## Testing"))
+        describe = body.split("## Describe your changes")[1].split("## Checklist")[0]
+        self.assertIn("Changed a.py to fix it.", describe)
+        self.assertIn("- [ ] Tests added", body)  # a heading the summary lacks keeps the template's text
+        self.assertIn("Work Item: **WI-1**", body)
+
+    def test_a_template_in_dot_github_is_used(self):
+        self._write(".github/pull_request_template.md", _TEMPLATE)
+        body = self._body()
+        self.assertIn("## Describe your changes\n\nChanged a.py to fix it.", body)
+
+    def test_a_summary_section_with_the_same_heading_fills_that_heading(self):
+        self._write("pull_request_template.md", _TEMPLATE)
+        body = self._body(report="## checklist\n\n- [x] Tests added\n\n## Describe your changes\n\nDid it.")
+        self.assertIn("## Describe your changes\n\nDid it.", body)
+        self.assertIn("## Checklist\n\n- [x] Tests added", body)
+
+    def test_without_a_template_the_body_is_the_summary_and_the_files_changed(self):
+        body = self._body()
+        self.assertTrue(body.startswith("Work Item: **WI-1**"))
+        self.assertIn("Changed a.py to fix it.", body)
+        self.assertIn("## Files changed\n\n- `a.py`", body)
+        self.assertIn("## Testing", body)
+
+    def test_the_sandbox_arguments_are_not_in_the_body(self):
+        for template in (None, _TEMPLATE):
+            if template:
+                self._write("pull_request_template.md", template)
+            body = self._body(description=_SANDBOX_ARGS)
+            self.assertNotIn("Sandbox arguments", body)
+            self.assertNotIn("EXACT values", body)
+            self.assertNotIn("## Work order", body)
+            self.assertNotIn("Opened automatically", body)
