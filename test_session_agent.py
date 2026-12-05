@@ -77,6 +77,7 @@ class SessionCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         srv._test_results.clear()
+        srv._command_results.clear()
 
     def _session(self, commands=(), **settings):
         client = FakeClient(commands)
@@ -411,6 +412,88 @@ class TestRunCommand(SessionCase):
         kill.assert_called_once()
         self.assertEqual(kill.call_args.args[0], 4242)
         self.assertEqual((status, result["status"], result["exit_code"], result["timed_out"], result["output_tail"]), ("ok", "command_failed", 124, True, "partial"))
+
+    def test_lint_runs_with_json_output_and_returns_the_file_and_line_of_each_problem(self):
+        report = [{"filePath": os.path.join(self.app, "frontend/src/a.js"), "messages": [
+            {"ruleId": "no-unused-vars", "severity": 2, "message": "'x' is defined but never used.", "line": 7, "column": 5}]}]
+        self.output, self.rc = "yarn run v1.22\n$ eslint . --format json\n" + json.dumps(report) + "\nerror Command failed with exit code 1.\n", 1
+        status, result = self._run("yarn_lint")
+        self.assertEqual(self.spawned[-1][0], ["yarn", "lint", "--format", "json"])
+        self.assertEqual((status, result["status"]), ("ok", "command_failed"))
+        self.assertEqual(len(result["problems"]), 1)
+        self.assertEqual(
+            result["problems"][0],
+            {"file": "frontend/src/a.js", "line": 7, "column": 5, "message": "'x' is defined but never used.", "rule": "no-unused-vars"},
+        )
+
+    def test_lint_problems_are_capped_at_50_and_are_none_when_the_output_is_not_json(self):
+        report = [{"filePath": os.path.join(self.app, "frontend/b.js"), "messages": [{"ruleId": "r", "message": "m", "line": n, "column": 1} for n in range(80)]}]
+        self.output, self.rc = json.dumps(report), 1
+        self.assertEqual(len(self._run("yarn_lint")[1]["problems"]), 50)
+        self.output = "[eslint crashed\n"
+        self.assertIsNone(self._run("yarn_lint")[1]["problems"])
+
+    def test_a_build_that_runs_too_long_is_killed_and_the_agent_is_told(self):
+        class Hung(FakeProc):
+            def communicate(self, timeout=None):
+                if not getattr(self, "killed", False):
+                    raise subprocess.TimeoutExpired("yarn", timeout)
+                return "partial\n", None
+
+        proc = Hung("", None)
+        with patch.object(srv, "_spawn", return_value=proc), patch.object(srv.os, "killpg", side_effect=lambda *a: setattr(proc, "killed", True)) as kill:
+            _status, result = self._run("yarn_build")
+        kill.assert_called_once()
+        self.assertEqual((result["timed_out"], result["exit_code"], result["message"]), (True, 124, "yarn_build stopped after 1800 seconds"))
+        with patch.object(srv, "_spawn", return_value=Hung("", None)), patch.object(srv.os, "killpg"):
+            _status, result = self._run("yarn_lint")
+        self.assertEqual(result["message"], "yarn_lint stopped after 300 seconds")
+        self.assertIsNone(result["problems"])
+
+    def _finalize_and_read_pr_body(self):
+        sent = []
+
+        def fake_github(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/o/r/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "_tests_for_tree", return_value=(True, "", "", [])), patch.object(
+            srv, "_repo_for_local_clone", return_value="o/r"
+        ), patch.object(srv, "_github_request", side_effect=fake_github):
+            _status, result = self.session.execute(self._command(
+                9, "finalize", "open_pull_request", args={"summary": "Did it."}, work_item_description="Fix it.",
+            ))
+        self.assertEqual(result["pr_url"], "https://github.com/o/r/pull/9")
+        return next(body for method, url, body in sent if method == "POST" and url.endswith("/pulls"))["body"]
+
+    def _edit(self, seq, new):
+        self.session.execute(self._command(seq, "tool", "edit_file", args={"path": "processa/a.py", "old_string": "two", "new_string": new}))
+
+    def test_a_passed_build_is_reported_in_the_pull_request_body(self):
+        self.new_lock = None
+        self._edit(1, "2")
+        self._run("yarn_build")
+        self.assertEqual(self.spawned[-1][0], ["yarn", "build"])
+        body = self._finalize_and_read_pr_body()
+        self.assertIn("Build: passed", body)
+        self.assertLess(body.index("## Testing"), body.index("Build: passed"))
+
+    def test_a_failed_build_is_reported_as_failed(self):
+        self.new_lock, self.rc = None, 1
+        self._edit(1, "2")
+        self._run("yarn_build")
+        self.assertIn("Build: failed", self._finalize_and_read_pr_body())
+
+    def test_an_edit_after_the_build_means_the_build_was_not_run_on_this_tree(self):
+        self.new_lock = None
+        self._edit(1, "2")
+        self._run("yarn_build")
+        self._edit(2, "3")
+        body = self._finalize_and_read_pr_body()
+        self.assertIn("Build: not run on this tree", body)
+        self.assertNotIn("Build: passed", body)
 
 
 class TestTheLoop(SessionCase):
