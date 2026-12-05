@@ -2209,15 +2209,59 @@ def _run_tests(target_app, base_branch=None):
 
 CHECK = object()  # stands for the lockfile-check flag, which differs between Yarn 1 and Yarn 3
 # The only commands the agent may run in the sandbox: name -> arguments after the yarn executable.
-_COMMANDS = {"yarn_install": ("install",), "yarn_install_check": ("install", CHECK)}
+# ESLint 9 has no unix formatter, so lint asks for JSON and run_command parses it.
+_COMMANDS = {
+    "yarn_install": ("install",), "yarn_install_check": ("install", CHECK),
+    "yarn_build": ("build",), "yarn_lint": ("lint", "--format", "json"),
+}
 _COMMAND_TIMEOUT_SECONDS = 900
+_COMMAND_TIMEOUTS = {"yarn_build": 1800, "yarn_lint": 300}  # name -> seconds, where it differs from the default
+_MAX_LINT_PROBLEMS = 50
+
+
+def _lint_problems(output, folder, app_dir):
+    """The problems in ESLint's JSON report found in a command's output: [{file (relative to app_dir), line, column, message, rule}],
+    at most _MAX_LINT_PROBLEMS. None when the output holds no readable JSON report. yarn prints its own lines around the report."""
+    decoder = json.JSONDecoder()
+    text = output or ""
+    report = None
+    start = text.find("[")
+    while start != -1 and report is None:
+        if start == 0 or text[start - 1] == "\n":
+            try:
+                value, _end = decoder.raw_decode(text, start)
+            except ValueError:
+                value = None
+            if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+                report = value
+        start = text.find("[", start + 1)
+    if report is None:
+        return None
+    problems = []
+    for entry in report:
+        file_path = entry.get("filePath")
+        messages = entry.get("messages")
+        if not isinstance(file_path, str) or not isinstance(messages, list):
+            continue
+        relative = os.path.relpath(os.path.join(folder, file_path), app_dir)
+        for message in messages:
+            if len(problems) >= _MAX_LINT_PROBLEMS:
+                return problems
+            if isinstance(message, dict):
+                problems.append({
+                    "file": relative, "line": message.get("line"), "column": message.get("column"),
+                    "message": message.get("message"), "rule": message.get("ruleId"),
+                })
+    return problems
 _COMMAND_TAIL_LINES = 60
 _COMMAND_TAIL_CHARS = 4000
 
 
 def run_command(target_app, args):
-    """Run one allowed command (yarn install, or the same with the lockfile check) in a folder of the app. Returns exit_code, timed_out,
-    output_tail and, when the run rewrote the folder's yarn.lock, changed (its repo-relative path, for the caller to commit)."""
+    """Run one allowed command (yarn install, the same with the lockfile check, build or lint) in a folder of the app. Returns exit_code,
+    timed_out, output_tail and, when the run rewrote the folder's yarn.lock, changed (its repo-relative path, for the caller to commit).
+    A timed-out command is killed and gets a message; lint also gets problems; a build's pass/fail is kept for the pull request."""
+    timeout = _COMMAND_TIMEOUTS.get(args.get("command"), _COMMAND_TIMEOUT_SECONDS)
     import signal
     name = args.get("command")
     if not isinstance(name, str) or name not in _COMMANDS:
@@ -2242,7 +2286,7 @@ def run_command(target_app, args):
     except OSError as exc:
         return {"error": f"could not start {' '.join(argv)}: {type(exc).__name__}: {exc}"}
     try:
-        output, _ = proc.communicate(timeout=_COMMAND_TIMEOUT_SECONDS)
+        output, _ = proc.communicate(timeout=timeout)
         exit_code = proc.returncode
     except subprocess.TimeoutExpired:
         timed_out, exit_code = True, 124
@@ -2254,6 +2298,14 @@ def run_command(target_app, args):
             output = ""
     tail = "\n".join((output or "").splitlines()[-_COMMAND_TAIL_LINES:])[-_COMMAND_TAIL_CHARS:]
     result = {"command": name, "exit_code": exit_code, "timed_out": timed_out, "output_tail": tail}
+    if timed_out:
+        result["message"] = f"{name} stopped after {timeout} seconds"
+    if name == "yarn_lint":
+        result["problems"] = _lint_problems(output, folder, app_dir)
+    if name == "yarn_build":
+        if len(_command_results) >= _TEST_RESULTS_KEPT:
+            _command_results.pop(next(iter(_command_results)))
+        _command_results[(target_app, _tree_fingerprint(target_app), name)] = exit_code == 0
     lockfile = os.path.relpath(os.path.join(folder, "yarn.lock"), app_dir)
     if lockfile in _pending_paths(target_app):
         result["changed"] = lockfile
@@ -2314,6 +2366,8 @@ def _node_tests_for(app_dir, paths):
 
 _test_results = {}
 _TEST_RESULTS_KEPT = 20
+# (target_app, tree fingerprint, command name) -> whether the command passed; only yarn_build is kept, in memory.
+_command_results = {}
 
 
 def _head_commit(target_app):
@@ -2580,7 +2634,7 @@ def _squash_and_push(target_app, head_branch, base_branch, files, title, github_
 def _open_pr(
     target_app, git_branch, work_item_description, files, github_token, correlation_id, agent_report,
     tests_passed=True, stderr_tail="", work_item_id=None, agent_name="Dev Agent", title=None, pr_type=None,
-    failing_tests=None, stdout="",
+    failing_tests=None, stdout="", build=None,
 ):
     """Create a branch off git_branch, commit every changed file via the
     Contents API, and open a PR. Returns (pr_url, None) on success or
@@ -2619,6 +2673,8 @@ def _open_pr(
             + "The pull request is opened anyway so the diff is not lost; treat it as unverified until the cause is confirmed.\n\n"
             f"```\n{(stderr_tail or '(no output captured)')[-3000:]}\n```"
         )
+    build_line = "Build: not run on this tree" if build is None else "Build: passed" if build else "Build: failed"
+    testing_section += f"\n\n{build_line}"
     work_item_line = f"Work Item: **{work_item_id}**\n\n" if work_item_id else ""
     body = work_item_line + _pr_body(f"{BENCH_DIR}/apps/{target_app}", agent_report, file_list, testing_section)
 
@@ -2983,6 +3039,8 @@ def _tool_open_pull_request(target_app, args, run_ctx):
     files = _collect_changed_files(target_app, run_ctx["git_branch"])
     if not files:
         return {"error": f"The working branch has no changes against {run_ctx['git_branch']}. Make an edit first, then open the pull request."}
+    # Looked up before the tests run, so the tree is the one the build ran on.
+    build = _command_results.get((target_app, _tree_fingerprint(target_app), "yarn_build"))
     passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, run_ctx["git_branch"])
     pr_url, pr_error = _open_pr(
         target_app, run_ctx["git_branch"], run_ctx["work_item_description"], files,
@@ -2990,7 +3048,7 @@ def _tool_open_pull_request(target_app, args, run_ctx):
         tests_passed=passed, stderr_tail=stderr, work_item_id=run_ctx.get("work_item_id"),
         agent_name=run_ctx.get("agent_name") or "Dev Agent",
         title=args.get("title"), pr_type=args.get("type"),
-        failing_tests=failing_tests, stdout=stdout,
+        failing_tests=failing_tests, stdout=stdout, build=build,
     )
     if pr_url:
         return {"pr_url": pr_url, "tests_passed": passed, "failing_tests": failing_tests}
