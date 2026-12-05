@@ -2394,6 +2394,59 @@ def app_dir_name(target_app):
     return name
 
 
+_MD_HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t#]*$")
+_PR_TEMPLATE_PATHS = ("pull_request_template.md", ".github/pull_request_template.md", "docs/pull_request_template.md")
+
+
+def _md_sections(text):
+    """[(heading line, body text)] for every "#" heading in text, in order. Text before the first heading is dropped."""
+    sections = []
+    for line in (text or "").splitlines():
+        if _MD_HEADING.match(line.strip()):
+            sections.append([line.strip(), []])
+        elif sections:
+            sections[-1][1].append(line)
+    return [(heading, "\n".join(lines).strip()) for heading, lines in sections]
+
+
+def _heading_key(heading_line):
+    match = _MD_HEADING.match(heading_line)
+    return (match.group(1) if match else heading_line).strip().rstrip(":").strip().lower()
+
+
+def _pr_body(app_dir, summary, file_list, testing_section):
+    """The pull request body. With a pull_request_template.md in the target repo (root, then .github/, then docs/) the
+    body keeps the template's headings in order, filled from the summary; without one it is the summary. Either way
+    it ends with the files changed and the testing section."""
+    summary = (summary or "").strip() or "(the agent finished without a summary)"
+    template = ""
+    for rel_path in _PR_TEMPLATE_PATHS:
+        try:
+            with open(os.path.join(app_dir, rel_path), "r", encoding="utf-8") as fh:
+                template = fh.read()
+            break
+        except (OSError, UnicodeDecodeError):
+            continue
+    template_sections = _md_sections(template)
+    tail = f"## Files changed\n\n{file_list}\n\n## Testing\n\n{testing_section}"
+    if not template_sections:
+        return f"{summary}\n\n{tail}"
+
+    summary_sections = {}
+    for heading, text in _md_sections(summary):
+        summary_sections.setdefault(_heading_key(heading), text)
+    template_keys = {_heading_key(heading) for heading, _ in template_sections}
+    if not (set(summary_sections) & template_keys):
+        # No section of the summary lines up with the template: the whole summary goes under one heading.
+        target = next((h for h, _ in template_sections if "describe" in h.lower()), template_sections[0][0])
+        summary_sections = {_heading_key(target): summary}
+    parts = []
+    for heading, template_text in template_sections:
+        text = summary_sections.get(_heading_key(heading), template_text)
+        parts.append(f"{heading}\n\n{text}".rstrip())
+    return "\n\n".join(parts) + f"\n\n{tail}"
+
+
 _PR_TYPES = ("feat", "fix", "chore", "docs", "refactor", "test", "style", "perf", "build", "ci", "revert")
 _PR_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _PR_TYPE_PREFIX = re.compile(r"^(" + "|".join(_PR_TYPES) + r")\s*(?:\([^)]*\))?\s*!?\s*:\s*", re.IGNORECASE)
@@ -2521,14 +2574,7 @@ def _open_pr(
             f"```\n{(stderr_tail or '(no output captured)')[-3000:]}\n```"
         )
     work_item_line = f"Work Item: **{work_item_id}**\n\n" if work_item_id else ""
-    body = (
-        f"Opened automatically by the agent sandbox ({correlation_id}).\n\n"
-        f"{work_item_line}"
-        f"## Work order\n\n{work_item_description}\n\n"
-        f"## What changed\n\n{agent_report.strip() or '(the agent finished without a summary)'}\n\n"
-        f"## Files changed\n\n{file_list}\n\n"
-        f"## Testing\n\n{testing_section}"
-    )
+    body = work_item_line + _pr_body(f"{BENCH_DIR}/apps/{target_app}", agent_report, file_list, testing_section)
 
     # With the working tree on the head branch, the branch is squashed to one commit named like the title and
     # pushed. Otherwise only what is still uncommitted here (the bundled coding loop) goes up through the Contents API.
