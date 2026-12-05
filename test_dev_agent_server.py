@@ -1184,7 +1184,7 @@ class TestWorkItemIdThreading(unittest.TestCase):
         self.assertEqual(ref["ref"], "refs/heads/WI-002322")
         pr = next(b for m, u, b in sent if m == "POST" and u.endswith("/pulls"))
         self.assertEqual(pr["head"], "WI-002322")
-        self.assertTrue(pr["title"].startswith("WI-002322: "))
+        self.assertTrue(pr["title"].startswith("feat(WI-002322): "))
         self.assertIn("Work Item: **WI-002322**", pr["body"])
 
     def test_without_a_work_item_id_nothing_changes(self):
