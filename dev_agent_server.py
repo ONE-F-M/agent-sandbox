@@ -2448,7 +2448,7 @@ def _squash_and_push(target_app, head_branch, base_branch, files, title, github_
         return text.replace(github_token, "***") if github_token else text
 
     def git(cmd):
-        return _run(f"cd {shlex.quote(app_dir)} && {cmd}")
+        return _run("cd " + shlex.quote(app_dir) + " && " + cmd)
 
     head = git("git rev-parse HEAD")
     if head.returncode != 0:
@@ -2532,7 +2532,8 @@ def _open_pr(
 
     # With the working tree on the head branch, the branch is squashed to one commit named like the title and
     # pushed. Otherwise only what is still uncommitted here (the bundled coding loop) goes up through the Contents API.
-    current = _run(f"cd {shlex.quote(f'{BENCH_DIR}/apps/{target_app}')} && git rev-parse --abbrev-ref HEAD")
+    local_clone = f"{BENCH_DIR}/apps/{target_app}"
+    current = _run(f"cd {shlex.quote(local_clone)} && git rev-parse --abbrev-ref HEAD")
     on_head_branch = current.returncode == 0 and current.stdout.strip() == head_branch
     pending = set() if on_head_branch else _pending_paths(target_app)
     uploads = {path: content for path, content in files.items() if path in pending}
