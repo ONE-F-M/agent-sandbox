@@ -426,7 +426,8 @@ class TestScopedTests(unittest.TestCase):
         with patch.object(srv, "_changed_paths", return_value=["a"]), patch.object(
             srv, "_test_modules_for", return_value=["m.a", "m.b"]
         ), patch.object(srv, "_run", side_effect=[ok, bad]) as run:
-            passed, _out, _err, failing = srv._run_tests("processa", "staging")
+            passed, out, _err, failing = srv._run_tests("processa", "staging")
+        self.assertTrue(out.startswith("Test modules run: m.a"))
         self.assertEqual(run.call_count, 2)
         self.assertIn("--module m.a", run.call_args_list[0].args[0])
         self.assertFalse(passed)
@@ -1207,6 +1208,66 @@ class TestWorkItemIdThreading(unittest.TestCase):
         self.assertEqual(pr["head"], srv._head_branch_for("processa", "staging", "Fix the thing."))
         self.assertTrue(pr["title"].startswith("feat: "))
         self.assertNotIn("Work Item:", pr["body"])
+
+class TestPrTestingSection(unittest.TestCase):
+    def _open(self, **kwargs):
+        sent = []
+
+        def fake_request(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "GET" and "/git/ref/heads/" in url:
+                return {"object": {"sha": "base-sha"}}
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/ONE-F-M/processa/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "_repo_for_local_clone", return_value="ONE-F-M/processa"), patch.object(
+            srv, "_github_request", side_effect=fake_request
+        ), patch.object(srv, "_pending_paths", return_value={"a.py"}):
+            _url, err = srv._open_pr(
+                "processa", "staging", "Fix the thing.", {"a.py": "x"}, "gh-token", "corr-1", "changed a.py",
+                work_item_id="WI-1", **kwargs,
+            )
+        self.assertIsNone(err)
+        return next(b for m, u, b in sent if m == "POST" and u.endswith("/pulls"))
+
+    def test_failing_tests_are_listed_and_the_title_has_no_warning(self):
+        pr = self._open(
+            tests_passed=False, failing_tests=["test_b (m.B)"], stderr_tail="Traceback boom",
+            stdout="Test modules run: m.a, m.b\nFAIL: test_b (m.B)\n",
+        )
+        self.assertIn("Tests failed:", pr["body"])
+        self.assertIn("- test_b (m.B)", pr["body"])
+        self.assertIn("Traceback boom", pr["body"])
+        self.assertNotIn("Tests failed", pr["title"])
+        self.assertNotIn("\u26a0", pr["title"])
+        self.assertNotIn("\u26a0", pr["body"])
+
+    def test_passing_tests_say_which_modules_ran_and_that_they_passed(self):
+        pr = self._open(tests_passed=True, failing_tests=[], stdout="Test modules run: m.a, m.b\nOK\n")
+        self.assertIn("Tests passed.", pr["body"])
+        self.assertIn("Test modules run: m.a, m.b", pr["body"])
+
+    def test_no_tests_ran_is_not_reported_as_passed(self):
+        pr = self._open(
+            tests_passed=True, failing_tests=[],
+            stdout="No test file matches the changed files, so no tests ran.",
+        )
+        self.assertIn("No tests ran", pr["body"])
+        self.assertNotIn("Tests passed.", pr["body"])
+
+    def test_open_pull_request_passes_failing_tests_and_stdout_to_open_pr(self):
+        run_ctx = {
+            "git_branch": "staging", "work_item_description": "Fix it.", "work_item_id": "WI-1",
+            "github_token": "gh-token", "correlation_id": "corr-1",
+        }
+        with patch.object(srv, "_collect_changed_files", return_value={"a.py": "x"}), patch.object(
+            srv, "_tests_for_tree", return_value=(False, "Test modules run: m.a\n", "err", ["test_b (m.B)"])
+        ), patch.object(srv, "_open_pr", return_value=("https://github.com/x/y/pull/1", None)) as open_pr:
+            srv._tool_open_pull_request("processa", {"summary": "s"}, run_ctx)
+        self.assertEqual(open_pr.call_args.kwargs["failing_tests"], ["test_b (m.B)"])
+        self.assertEqual(open_pr.call_args.kwargs["stdout"], "Test modules run: m.a\n")
+
 
 class TestPrTitle(unittest.TestCase):
     def test_the_7472_text_gives_the_description_as_subject_with_no_id_link_or_label(self):

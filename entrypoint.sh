@@ -147,6 +147,17 @@ create_and_install_site() {
     echo "DEBUG: Enabling tests on the sandboxed site..."
     su - frappe -c "cd $BENCH_DIR && bench --site $SITE_NAME set-config allow_tests true"
 
+    # `bench run-tests --app X` runs only X's before_tests hooks, so ERPNext's own setup never ran and any test that
+    # reached Company failed with "Could not find Warehouse Type: Transit". Run it once here instead; _run_tests
+    # passes --skip-before-tests so it is not repeated per module.
+    echo "DEBUG: Running ERPNext before_tests setup once..."
+    su - frappe -c "cd $BENCH_DIR && bench --site $SITE_NAME execute erpnext.setup.utils.before_tests"
+
+    # The test site carries a customization that makes ToDo allocated_to mandatory, which fails frappe_agile's tests
+    # with MandatoryError. Remove it from the test site.
+    echo "DEBUG: Removing the ToDo allocated_to mandatory customization..."
+    su - frappe -c "cd $BENCH_DIR && bench --site $SITE_NAME execute frappe.delete_doc --args \"['Property Setter', 'ToDo-allocated_to-reqd']\""
+
     echo "DEBUG: Site creation complete."
 }
 
