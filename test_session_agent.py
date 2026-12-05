@@ -239,6 +239,61 @@ class TestSlowCommands(SessionCase):
         self.assertEqual((target_app, args), ("processa", {"summary": "Did it."}))
         self.assertEqual((run_ctx["work_item_id"], run_ctx["work_item_description"], run_ctx["git_branch"]), ("WI-1", "Fix it.", "staging"))
 
+    def test_finalize_leaves_one_commit_named_like_the_pull_request_title(self):
+        session, _ = self._edited()
+        session.execute(self._command(2, "tool", "write_file", args={"path": "processa/c.py", "content": "c\n"}))
+        sent = []
+
+        def fake_github(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/o/r/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "_tests_for_tree", return_value=(True, "", "", [])), patch.object(
+            srv, "_repo_for_local_clone", return_value="o/r"
+        ), patch.object(srv, "_github_request", side_effect=fake_github):
+            _status, result = session.execute(self._command(
+                3, "finalize", "open_pull_request",
+                args={"summary": "Did it.", "title": "fix(WI-1): Stop the crash", "type": "fix"}, work_item_description="Fix it.",
+            ))
+        self.assertEqual(result["pr_url"], "https://github.com/o/r/pull/9")
+        pr = next(body for method, url, body in sent if method == "POST" and url.endswith("/pulls"))
+        self.assertEqual(pr["title"], "fix(WI-1): Stop the crash")
+        self.assertEqual(git(self.origin, "rev-list", "--count", "staging..WI-1"), "1")
+        self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "WI-1"), pr["title"])
+        self.assertEqual(self._pushed("processa/a.py"), "one 2")
+        self.assertEqual(self._pushed("processa/c.py"), "c")
+        self.assertFalse([url for _method, url, _body in sent if "/contents/" in url])
+
+    def test_finalize_refuses_a_push_when_origin_moved_and_opens_no_pull_request(self):
+        session, _ = self._edited()
+        sent = []
+
+        def move_origin(*_args, **_kwargs):
+            other = os.path.join(self.root, "other")
+            git(self.root, "clone", "-q", "-b", "WI-1", self.origin, other)
+            with open(os.path.join(other, "processa/b.py"), "w") as fh:
+                fh.write("moved\n")
+            git(other, "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-a", "-m", "moved")
+            git(other, "push", "-q", "origin", "WI-1")
+            return True, "", "", []
+
+        def fake_github(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url))
+            return {}
+
+        with patch.object(srv, "_tests_for_tree", side_effect=move_origin), patch.object(
+            srv, "_repo_for_local_clone", return_value="o/r"
+        ), patch.object(srv, "_github_request", side_effect=fake_github):
+            _status, result = session.execute(self._command(
+                2, "finalize", "open_pull_request", args={"summary": "Did it."}, work_item_description="Fix it.",
+            ))
+        self.assertNotIn("pr_url", result)
+        self.assertIn("git push", result["pr_error"])
+        self.assertFalse([entry for entry in sent if entry[1].endswith("/pulls")])
+        self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "WI-1"), "moved")
+
     def test_a_pull_request_that_could_not_open_reports_why(self):
         session, _ = self._edited()
         failing = {"error": "GitHub API error (403)", "failing_tests": ["t"]}
