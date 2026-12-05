@@ -355,7 +355,7 @@ class TestRunCommand(SessionCase):
         self.assertEqual(kwargs["cwd"], os.path.join(self.app, "frontend"))
         self.assertEqual(kwargs["env"]["COREPACK_ENABLE_DOWNLOAD_PROMPT"], "0")
         self.assertIn("run_command via Dev Agent", git(self.app, "log", "-1", "--format=%s"))
-        self.assertEqual(self._pushed("frontend/yarn.lock"), "# old")
+        self.assertNotIn("frontend/yarn.lock", git(self.origin, "ls-tree", "-r", "--name-only", "WI-1"))
         self.session.checkpoint()
         self.assertEqual(self._pushed("frontend/yarn.lock"), "# new")
 
