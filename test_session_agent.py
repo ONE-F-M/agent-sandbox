@@ -331,6 +331,7 @@ class TestRunCommand(SessionCase):
                 fh.write(text)
         git(self.app, "add", "-A")
         git(self.app, "commit", "-q", "-m", "yarn files")
+        git(self.app, "push", "-q", "origin", "HEAD:staging")
         self.session, _ = self._session()
         self.spawned, self.output, self.rc, self.new_lock = [], "added 1 package\n", 0, "# new\n"
         patcher = patch.object(srv, "_spawn", side_effect=self._fake_spawn)
