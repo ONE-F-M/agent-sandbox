@@ -51,6 +51,7 @@ import socket
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2393,9 +2394,94 @@ def app_dir_name(target_app):
     return name
 
 
+_PR_TYPES = ("feat", "fix", "chore", "docs", "refactor", "test", "style", "perf", "build", "ci", "revert")
+_PR_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_PR_TYPE_PREFIX = re.compile(r"^(" + "|".join(_PR_TYPES) + r")\s*(?:\([^)]*\))?\s*!?\s*:\s*", re.IGNORECASE)
+_PR_EDGE = " :;,-\u2013\u2014|"
+_PR_TITLE_MAX = 100
+
+
+def _pr_first_line(text):
+    return next((line.strip() for line in str(text or "").splitlines() if line.strip()), "")
+
+
+def _pr_subject(line, work_item_id):
+    """(type from a leading type(scope): prefix or None, subject) for one line of text, with URLs, the Work Item id,
+    "Work Item:", the prefix and emoji (Unicode category So, variation selector, joiner) removed."""
+    text = _PR_URL.sub(" ", line)
+    text = re.sub(r"work item\s*:", " ", text, flags=re.IGNORECASE)
+    if work_item_id:
+        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(work_item_id)}(?![A-Za-z0-9])", " ", text, flags=re.IGNORECASE)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "So" and ch not in "\ufe0f\u200d")
+    text = " ".join(text.split()).strip(_PR_EDGE)
+    found = _PR_TYPE_PREFIX.match(text)
+    kind = None
+    if found:
+        kind = found.group(1).lower()
+        text = text[found.end():]
+    return kind, " ".join(text.split()).strip(_PR_EDGE)
+
+
+def _pr_title(title, pr_type, work_item_id, description):
+    """The pull request title, and the commit message, as 'type(WI-x): subject' on one line of at most 100 characters.
+    The subject is the first line of the title, or of the description when the title gives none. The type comes from
+    the title's own prefix, else pr_type when it is feat or fix, else feat."""
+    work_item_id = str(work_item_id or "").strip()
+    title_type, subject = _pr_subject(_pr_first_line(title), work_item_id)
+    if not subject:
+        _ignored, subject = _pr_subject(_pr_first_line(description), work_item_id)
+    subject = subject or "update"
+    requested = str(pr_type or "").strip().lower()
+    kind = title_type or (requested if requested in ("feat", "fix") else "feat")
+    prefix = f"{kind}({work_item_id}): " if work_item_id else f"{kind}: "
+    return (prefix + subject)[:_PR_TITLE_MAX].rstrip(_PR_EDGE + ".") if len(prefix + subject) > _PR_TITLE_MAX else prefix + subject
+
+
+def _squash_and_push(target_app, head_branch, base_branch, files, title, github_token, agent_name="Dev Agent"):
+    """Leaves the head branch holding ONE commit on top of the base, its message the pull request title, and pushes it.
+    Returns (True, None) or (False, error). The push only replaces the head branch when origin still has the commit
+    this started from (--force-with-lease), so work someone else pushed meanwhile is refused, never overwritten."""
+    app_dir = f"{BENCH_DIR}/apps/{target_app}"
+    user_name, user_email = _git_identity_for(agent_name)
+
+    def scrub(text):
+        return text.replace(github_token, "***") if github_token else text
+
+    def git(cmd):
+        return _run("cd " + shlex.quote(app_dir) + " && " + cmd)
+
+    head = git("git rev-parse HEAD")
+    if head.returncode != 0:
+        return False, f"git rev-parse HEAD failed: {scrub(head.stderr[-500:])}"
+    old_sha = head.stdout.strip()
+    with _authed_remote(app_dir, github_token):
+        if files:
+            added = git("git add -A -- " + " ".join(shlex.quote(path) for path in sorted(files)))
+            if added.returncode != 0:
+                return False, f"git add failed: {scrub(added.stderr[-500:])}"
+        base = git(f"git merge-base {shlex.quote('origin/' + base_branch)} HEAD")
+        if base.returncode != 0 or not base.stdout.strip():
+            return False, f"no merge-base between origin/{base_branch} and HEAD: {scrub(base.stderr[-500:])}"
+        reset = git(f"git reset -q --soft {shlex.quote(base.stdout.strip())}")
+        if reset.returncode != 0:
+            return False, f"git reset failed: {scrub(reset.stderr[-500:])}"
+        commit = git(
+            f"git -c user.email={shlex.quote(user_email)} -c user.name={shlex.quote(user_name)} "
+            f"commit -q -m {shlex.quote(title)}"
+        )
+        if commit.returncode != 0:
+            git(f"git reset -q --soft {shlex.quote(old_sha)}")
+            return False, f"git commit failed: {scrub((commit.stderr or commit.stdout)[-500:])}"
+        push = git(f"git push --force-with-lease={shlex.quote(head_branch + ':' + old_sha)} origin {shlex.quote(head_branch)}")
+        if push.returncode != 0:
+            git(f"git reset -q --soft {shlex.quote(old_sha)}")
+            return False, f"git push of {head_branch} failed: {scrub(push.stderr[-1000:])}"
+    return True, None
+
+
 def _open_pr(
     target_app, git_branch, work_item_description, files, github_token, correlation_id, agent_report,
-    tests_passed=True, stderr_tail="", work_item_id=None, agent_name="Dev Agent",
+    tests_passed=True, stderr_tail="", work_item_id=None, agent_name="Dev Agent", title=None, pr_type=None,
 ):
     """Create a branch off git_branch, commit every changed file via the
     Contents API, and open a PR. Returns (pr_url, None) on success or
@@ -2418,9 +2504,7 @@ def _open_pr(
     # updates one PR instead of opening another.
     head_branch = _head_branch_for(target_app, git_branch, work_item_description, work_item_id)
     work_item_id = (work_item_id or "").strip()
-    title_prefix = "" if tests_passed else "⚠️ Tests failed: "
-    subject = f"{work_item_id}: {work_item_description[:72]}" if work_item_id else f"{agent_name}: {work_item_description[:72]}"
-    title = f"{title_prefix}{subject}"
+    title = _pr_title(title, pr_type, work_item_id, work_item_description)
     file_list = "\n".join(f"- `{path}`" + (" (deleted)" if files[path] is None else "") for path in sorted(files))
     if tests_passed:
         testing_section = (
@@ -2446,11 +2530,20 @@ def _open_pr(
         f"## Testing\n\n{testing_section}"
     )
 
-    # Changes the fast tools or a session checkpoint already pushed are on the branch. Only what is still
-    # uncommitted here (the bundled coding loop) goes up through the Contents API.
-    pending = _pending_paths(target_app)
+    # With the working tree on the head branch, the branch is squashed to one commit named like the title and
+    # pushed. Otherwise only what is still uncommitted here (the bundled coding loop) goes up through the Contents API.
+    local_clone = f"{BENCH_DIR}/apps/{target_app}"
+    current = _run(f"cd {shlex.quote(local_clone)} && git rev-parse --abbrev-ref HEAD")
+    on_head_branch = current.returncode == 0 and current.stdout.strip() == head_branch
+    pending = set() if on_head_branch else _pending_paths(target_app)
     uploads = {path: content for path, content in files.items() if path in pending}
     try:
+        if on_head_branch:
+            squashed, squash_error = _squash_and_push(
+                target_app, head_branch, git_branch, files, title, github_token, agent_name,
+            )
+            if not squashed:
+                return None, squash_error
         if uploads:
             ref = _github_request("GET", f"{_GITHUB_API}/repos/{repo}/git/ref/heads/{git_branch}", github_token)
             base_sha = ref["object"]["sha"]
@@ -2804,6 +2897,7 @@ def _tool_open_pull_request(target_app, args, run_ctx):
         run_ctx["github_token"], run_ctx["correlation_id"], summary,
         tests_passed=passed, stderr_tail=stderr, work_item_id=run_ctx.get("work_item_id"),
         agent_name=run_ctx.get("agent_name") or "Dev Agent",
+        title=args.get("title"), pr_type=args.get("type"),
     )
     if pr_url:
         return {"pr_url": pr_url, "tests_passed": passed, "failing_tests": failing_tests}
