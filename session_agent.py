@@ -183,7 +183,7 @@ class Session:
                 "tool": self._tool, "run_tests": self._run_tests, "finalize": self._finalize, "close": self._close,
                 "prepare_site": self._prepare_site, "checkout_pr_head": self._checkout_pr_head,
                 "run_specs": self._run_specs, "run_specs_on_base": self._run_specs_on_base,
-                "upload_videos": self._upload_videos,
+                "upload_videos": self._upload_videos, "run_command": self._run_command,
             }[command["kind"]]
             status, result = handler(command, timings)
         except Exception as exc:  # noqa: BLE001 - reported to Processa as the command's result
@@ -218,6 +218,18 @@ class Session:
             "stdout_tail": stdout, "stderr_tail": stderr, "failing_tests": failing,
             "commit": srv._head_commit(self.target_app),
         }
+
+    def _run_command(self, command, timings):
+        """An allowed command (yarn install) in the checkout. A rewritten yarn.lock is committed, and pushed at the next checkpoint."""
+        with timings.span("command"):
+            result = srv.run_command(self.target_app, self._args(command))
+        if result.get("error"):
+            return "error", result
+        changed = result.get("changed")
+        if changed:
+            with timings.span("git"):
+                self._commit(changed, "run_command")
+        return "ok", {"status": "command_failed" if result["exit_code"] else "command_passed", **result}
 
     # Slow commands for the Testing Agent: the command is "ok" and the result's own status says how it went,
     # the same shape run_tests uses, so Processa's park/resume handles them like any other slow command.

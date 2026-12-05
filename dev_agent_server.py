@@ -2207,6 +2207,59 @@ def _run_tests(target_app, base_branch=None):
     return passed and not failing, stdout, stderr, failing
 
 
+CHECK = object()  # stands for the lockfile-check flag, which differs between Yarn 1 and Yarn 3
+# The only commands the agent may run in the sandbox: name -> arguments after the yarn executable.
+_COMMANDS = {"yarn_install": ("install",), "yarn_install_check": ("install", CHECK)}
+_COMMAND_TIMEOUT_SECONDS = 900
+_COMMAND_TAIL_LINES = 60
+_COMMAND_TAIL_CHARS = 4000
+
+
+def run_command(target_app, args):
+    """Run one allowed command (yarn install, or the same with the lockfile check) in a folder of the app. Returns exit_code, timed_out,
+    output_tail and, when the run rewrote the folder's yarn.lock, changed (its repo-relative path, for the caller to commit)."""
+    import signal
+    name = args.get("command")
+    if not isinstance(name, str) or name not in _COMMANDS:
+        return {"error": f"command {name!r} is not allowed. Allowed commands: {', '.join(sorted(_COMMANDS))}."}
+    app_dir = f"{BENCH_DIR}/apps/{target_app}"
+    try:
+        folder = _safe_path(app_dir, args.get("path") or "")
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not os.path.isfile(os.path.join(folder, "package.json")):
+        return {"error": f"no package.json in {args.get('path') or '.'!r}; give the folder that holds it."}
+    if os.path.isfile(os.path.join(folder, ".yarnrc.yml")):  # Yarn 3
+        executable, check = ["corepack", "yarn@3.8.7"], "--immutable"
+    else:
+        executable, check = ["yarn"], "--frozen-lockfile"
+    argv = executable + [check if arg is CHECK else arg for arg in _COMMANDS[name]]
+    env = {**os.environ, "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"}
+    timed_out = False
+    try:
+        proc = _spawn(argv, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                      text=True, errors="replace", start_new_session=True, env=env)
+    except OSError as exc:
+        return {"error": f"could not start {' '.join(argv)}: {type(exc).__name__}: {exc}"}
+    try:
+        output, _ = proc.communicate(timeout=_COMMAND_TIMEOUT_SECONDS)
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out, exit_code = True, 124
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            output, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            output = ""
+    tail = "\n".join((output or "").splitlines()[-_COMMAND_TAIL_LINES:])[-_COMMAND_TAIL_CHARS:]
+    result = {"command": name, "exit_code": exit_code, "timed_out": timed_out, "output_tail": tail}
+    lockfile = os.path.relpath(os.path.join(folder, "yarn.lock"), app_dir)
+    if lockfile in _pending_paths(target_app):
+        result["changed"] = lockfile
+    return result
+
+
 _MAX_TEST_MODULES = 10
 
 
