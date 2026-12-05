@@ -490,7 +490,7 @@ class TestRunCommand(SessionCase):
         self.new_lock = None
         self._edit(1, "2")
         self._run("yarn_build")
-        self._edit(2, "3")
+        self.session.execute(self._command(2, "tool", "write_file", args={"path": "processa/c.py", "content": "c\n"}))
         body = self._finalize_and_read_pr_body()
         self.assertIn("Build: not run on this tree", body)
         self.assertNotIn("Build: passed", body)
