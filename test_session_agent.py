@@ -311,6 +311,109 @@ class TestSlowCommands(SessionCase):
         self.assertTrue(session.unpushed)
 
 
+class FakeProc:
+    def __init__(self, output, returncode, pid=4242):
+        self.output, self.returncode, self.pid = output, returncode, pid
+
+    def communicate(self, timeout=None):
+        return self.output, None
+
+
+class TestRunCommand(SessionCase):
+    """The sandbox command tool: yarn install only, from an allowed list, with bounded output."""
+
+    def setUp(self):
+        super().setUp()
+        for name, text in (("frontend/package.json", \"{}\\n\"), (\"frontend/yarn.lock\", \"# old\\n\")):
+            path = os.path.join(self.app, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, \"w\") as fh:
+                fh.write(text)
+        git(self.app, \"add\", \"-A\")
+        git(self.app, \"commit\", \"-q\", \"-m\", \"yarn files\")
+        self.session, _ = self._session()
+        self.spawned, self.output, self.rc, self.new_lock = [], \"added 1 package\\n\", 0, \"# new\\n\"
+        patcher = patch.object(srv, \"_spawn\", side_effect=self._fake_spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _fake_spawn(self, argv, **kwargs):
+        self.spawned.append((argv, kwargs))
+        if self.new_lock is not None:
+            with open(os.path.join(kwargs[\"cwd\"], \"yarn.lock\"), \"w\") as fh:
+                fh.write(self.new_lock)
+        return FakeProc(self.output, self.rc)
+
+    def _run(self, command=\"yarn_install\", path=\"frontend\"):
+        return self.session.execute(self._command(1, \"run_command\", command, args={\"command\": command, \"path\": path}))
+
+    def test_a_rewritten_lockfile_is_committed_and_reaches_origin_at_the_checkpoint(self):
+        status, result = self._run()
+        self.assertEqual((status, result[\"status\"], result[\"exit_code\"], result[\"changed\"]), (\"ok\", \"command_passed\", 0, \"frontend/yarn.lock\"))
+        argv, kwargs = self.spawned[0]
+        self.assertEqual(argv, [\"yarn\", \"install\"])
+        self.assertEqual(kwargs[\"cwd\"], os.path.join(self.app, \"frontend\"))
+        self.assertEqual(kwargs[\"env\"][\"COREPACK_ENABLE_DOWNLOAD_PROMPT\"], \"0\")
+        self.assertIn(\"run_command via Dev Agent\", git(self.app, \"log\", \"-1\", \"--format=%s\"))
+        self.assertEqual(self._pushed(\"frontend/yarn.lock\"), \"# old\")
+        self.session.checkpoint()
+        self.assertEqual(self._pushed(\"frontend/yarn.lock\"), \"# new\")
+
+    def test_an_install_that_leaves_the_lockfile_alone_commits_nothing(self):
+        self.new_lock = None
+        _status, result = self._run()
+        self.assertNotIn(\"changed\", result)
+        self.assertFalse(self.session.unpushed)
+
+    def test_the_check_variant_uses_the_flag_of_the_yarn_in_the_folder(self):
+        self._run(\"yarn_install_check\")
+        self.assertEqual(self.spawned[-1][0], [\"yarn\", \"install\", \"--frozen-lockfile\"])
+        with open(os.path.join(self.app, \"frontend/.yarnrc.yml\"), \"w\") as fh:
+            fh.write(\"nodeLinker: node-modules\\n\")
+        self._run(\"yarn_install_check\")
+        self.assertEqual(self.spawned[-1][0], [\"corepack\", \"yarn@3.8.7\", \"install\", \"--immutable\"])
+
+    def test_a_command_that_is_not_allowed_is_refused_and_nothing_runs(self):
+        status, result = self._run(\"rm\")
+        self.assertEqual(status, \"error\")
+        self.assertIn(\"not allowed\", result[\"error\"])
+        self.assertIn(\"yarn_install\", result[\"error\"])
+        self.assertEqual(self.spawned, [])
+
+    def test_a_folder_outside_the_app_or_without_package_json_is_refused(self):
+        for path in (\"..\", \"processa\"):
+            status, result = self._run(path=path)
+            self.assertEqual(status, \"error\")
+        self.assertEqual(self.spawned, [])
+
+    def test_a_failed_install_returns_the_last_60_lines_and_the_exit_code(self):
+        self.output, self.rc = \"\".join(f\"line {n}\\n\" for n in range(1, 201)), 1
+        status, result = self._run()
+        self.assertEqual((status, result[\"status\"], result[\"exit_code\"], result[\"timed_out\"]), (\"ok\", \"command_failed\", 1, False))
+        lines = result[\"output_tail\"].splitlines()
+        self.assertEqual((len(lines), lines[0], lines[-1]), (60, \"line 141\", \"line 200\"))
+
+    def test_the_output_is_cut_to_4000_characters(self):
+        self.output, self.rc = \"x\" * 100 + \"\\n\", 1
+        self.output = (self.output) * 59 + \"y\" * 9000 + \"\\n\"
+        _status, result = self._run()
+        self.assertEqual(len(result[\"output_tail\"]), 4000)
+
+    def test_a_command_that_runs_too_long_is_killed_and_reported_as_exit_124(self):
+        class Hung(FakeProc):
+            def communicate(self, timeout=None):
+                if not getattr(self, \"killed\", False):
+                    raise subprocess.TimeoutExpired(\"yarn\", timeout)
+                return \"partial\\n\", None
+
+        proc = Hung(\"\", None)
+        with patch.object(srv, \"_spawn\", return_value=proc), patch.object(srv.os, \"killpg\", side_effect=lambda *a: setattr(proc, \"killed\", True)) as kill:
+            status, result = self._run()
+        kill.assert_called_once()
+        self.assertEqual(kill.call_args.args[0], 4242)
+        self.assertEqual((status, result[\"status\"], result[\"exit_code\"], result[\"timed_out\"], result[\"output_tail\"]), (\"ok\", \"command_failed\", 124, True, \"partial\"))
+
+
 class TestTheLoop(SessionCase):
     def test_commands_are_answered_in_order_with_their_sequence_numbers_and_close_ends_it(self):
         read = self._command(1, "tool", "read_file", args={"path": "processa/a.py"})
