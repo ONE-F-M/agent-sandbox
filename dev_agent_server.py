@@ -1264,7 +1264,8 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
         box = null;
       }
     }
-    if (box || callout) {
+    // A number with no box is drawn only when no element was asked for.
+    if (box || (callout && !selector)) {
       await page.evaluate(([b, n]) => {
         const mark = (css, text) => {
           const el = document.createElement('div');
