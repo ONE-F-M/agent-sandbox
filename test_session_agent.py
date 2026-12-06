@@ -1285,6 +1285,8 @@ class TestSpecs(TestingAgentCase):
         self.assertLess(script.index("border:3px solid"), script.index("page.screenshot("))
         self.assertIn("selector + ' >> visible=true'", script)
         self.assertGreater(script.index("element_missing"), script.index("page.screenshot("))
+        # a missing element gets no number either
+        self.assertIn("if (box || (callout && !selector))", script)
 
     def test_browser_snapshot_reports_an_element_that_is_not_on_the_page(self):
         self.node_answer = {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": [], "element_missing": "text=Nope"}
