@@ -1181,7 +1181,25 @@ async function assertStep(page, id, text) {
   await page.evaluate(() => { const b = document.getElementById('sandbox-assert-caption'); if (b) b.remove(); }).catch(() => {});
 }
 
-module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep };
+// The pull request's diff against its base, from git in the app's checkout: { files, added, removed } (changed file names, added
+// lines and removed lines, without the + or -). For a criterion about the code itself (a docstring, a rename, a line in patches.txt)
+// that no page shows. A path limits it to one file or folder. It reads only the two commits, never the working tree.
+function diff(path) {
+  const { execFileSync } = require('child_process');
+  const dir = process.env.SPEC_APP_DIR, base = process.env.SPEC_BASE_SHA, head = process.env.SPEC_HEAD_SHA;
+  if (!dir || !base || !head) throw new Error('the diff is not available: call prepare_site and checkout_pr_head first');
+  const text = execFileSync('git', ['diff', '--unified=0', '--no-color', base + '...' + head, ...(path ? ['--', String(path)] : [])],
+    { cwd: dir, encoding: 'utf8', maxBuffer: 50 * 1024 * 1024 });
+  const files = [], added = [], removed = [];
+  for (const line of text.split('\\n')) {
+    if (line.startsWith('+++ b/')) files.push(line.slice(6));
+    else if (line.startsWith('+') && !line.startsWith('+++')) added.push(line.slice(1));
+    else if (line.startsWith('-') && !line.startsWith('---')) removed.push(line.slice(1));
+  }
+  return { files, added, removed };
+}
+
+module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep, diff };
 """
 
 
@@ -1356,6 +1374,10 @@ def _spec_env(run_id, run_dir, code="head"):
         password = fh.read()
     env = {**os.environ, "SPEC_BASE_URL": f"http://127.0.0.1:{SERVE_PORT}", "SPEC_OUTPUT_DIR": os.path.join(run_dir, f"out-{code}"),
            "TEST_PASSWORD": password}
+    prepared = _load_prepared(run_id) or {}
+    if prepared.get("base_sha") and prepared.get("head_sha"):  # h.diff() reads the pull request's own two commits
+        env.update({"SPEC_APP_DIR": f"{BENCH_DIR}/apps/{prepared.get('target_app') or ''}", "SPEC_BASE_SHA": prepared["base_sha"],
+                    "SPEC_HEAD_SHA": prepared["head_sha"]})
     mobile = (_load_prepared(run_id) or {}).get("mobile")
     if mobile:  # the web build of the app is on its own port; specs open it with openApp() from mobile-helpers.js
         env.update({"SPEC_MOBILE_URL": mobile["url"], "SPEC_MOBILE_CONSENT_VERSION": mobile.get("consent_version") or ""})
