@@ -49,6 +49,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -1180,7 +1181,25 @@ async function assertStep(page, id, text) {
   await page.evaluate(() => { const b = document.getElementById('sandbox-assert-caption'); if (b) b.remove(); }).catch(() => {});
 }
 
-module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep };
+// The pull request's diff against its base, from git in the app's checkout: { files, added, removed } (changed file names, added
+// lines and removed lines, without the + or -). For a criterion about the code itself (a docstring, a rename, a line in patches.txt)
+// that no page shows. A path limits it to one file or folder. It reads only the two commits, never the working tree.
+function diff(path) {
+  const { execFileSync } = require('child_process');
+  const dir = process.env.SPEC_APP_DIR, base = process.env.SPEC_BASE_SHA, head = process.env.SPEC_HEAD_SHA;
+  if (!dir || !base || !head) throw new Error('the diff is not available: call prepare_site and checkout_pr_head first');
+  const text = execFileSync('git', ['diff', '--unified=0', '--no-color', base + '...' + head, ...(path ? ['--', String(path)] : [])],
+    { cwd: dir, encoding: 'utf8', maxBuffer: 50 * 1024 * 1024 });
+  const files = [], added = [], removed = [];
+  for (const line of text.split('\\n')) {
+    if (line.startsWith('+++ b/')) files.push(line.slice(6));
+    else if (line.startsWith('+') && !line.startsWith('+++')) added.push(line.slice(1));
+    else if (line.startsWith('-') && !line.startsWith('---')) removed.push(line.slice(1));
+  }
+  return { files, added, removed };
+}
+
+module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep, diff };
 """
 
 
@@ -1355,6 +1374,10 @@ def _spec_env(run_id, run_dir, code="head"):
         password = fh.read()
     env = {**os.environ, "SPEC_BASE_URL": f"http://127.0.0.1:{SERVE_PORT}", "SPEC_OUTPUT_DIR": os.path.join(run_dir, f"out-{code}"),
            "TEST_PASSWORD": password}
+    prepared = _load_prepared(run_id) or {}
+    if prepared.get("base_sha") and prepared.get("head_sha"):  # h.diff() reads the pull request's own two commits
+        env.update({"SPEC_APP_DIR": f"{BENCH_DIR}/apps/{prepared.get('target_app') or ''}", "SPEC_BASE_SHA": prepared["base_sha"],
+                    "SPEC_HEAD_SHA": prepared["head_sha"]})
     mobile = (_load_prepared(run_id) or {}).get("mobile")
     if mobile:  # the web build of the app is on its own port; specs open it with openApp() from mobile-helpers.js
         env.update({"SPEC_MOBILE_URL": mobile["url"], "SPEC_MOBILE_CONSENT_VERSION": mobile.get("consent_version") or ""})
@@ -2127,6 +2150,25 @@ _VALUE_DENIED = frozenset({"__Auth", "OAuth Bearer Token", "OAuth Client", "Toke
 # Run in the bench's Python. Refuses before calling anything unless the method belongs to the app under test and is whitelisted,
 # so a spec cannot reach a helper that was never meant to be called from outside. A call that raises (a validation error, a
 # permission error) is an answer, not a failure: the type and message come back so a spec can assert on them.
+# Loads a process map and the records it references with Processa's own map_loader, as Administrator, inside the sandbox site.
+_LOAD_SCRIPT = """
+import json, os, frappe
+with open(os.environ["CALL_PAYLOAD_FILE"]) as fh:
+    payload = json.load(fh)
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    frappe.set_user("Administrator")
+    from processa.agents_sandbox.map_loader import load
+    out = json.loads(json.dumps(load(payload), default=str))
+except Exception as exc:
+    frappe.db.rollback()
+    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
 _CALL_SCRIPT = """
 import json, os, frappe
 payload = json.loads(os.environ["CALL_PAYLOAD"])
@@ -2183,9 +2225,21 @@ print("CALL_JSON=" + json.dumps(out))
 """
 
 
-def _server_run(script, payload, target_app):
-    """Run one of the scripts above in the bench's Python. Returns (parsed answer, error)."""
-    env = {**os.environ, "SANDBOX_SITE": SITE_NAME, "CALL_APP": target_app, "CALL_PAYLOAD": json.dumps(payload)}
+def _server_run(script, payload, target_app, via_file=False):
+    """Run one of the scripts above in the bench's Python. Returns (parsed answer, error). A payload too big for an environment
+    variable (via_file) goes in a temporary file whose path the script reads from CALL_PAYLOAD_FILE."""
+    env = {**os.environ, "SANDBOX_SITE": SITE_NAME, "CALL_APP": target_app}
+    if not via_file:
+        return _run_script(script, {**env, "CALL_PAYLOAD": json.dumps(payload)})
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(payload, fh)
+    try:
+        return _run_script(script, {**env, "CALL_PAYLOAD_FILE": fh.name})
+    finally:
+        os.remove(fh.name)
+
+
+def _run_script(script, env):
     run = _exec([f"{BENCH_DIR}/env/bin/python", "-c", script], env=env, cwd=f"{BENCH_DIR}/sites", timeout=CALL_TIMEOUT_SECONDS)
     if run.returncode == 124:
         return None, f"it did not finish within {CALL_TIMEOUT_SECONDS} seconds"
@@ -2238,6 +2292,35 @@ def call_method(target_app, args):
     return _capped(answer, "result") if "result" in answer else answer
 
 
+LOAD_MAX_BYTES = 2_100_000
+
+
+def load_process_map(target_app, args):
+    """Load a process map (its XML and the export of what it references, fetched from the BA site by Processa) into the sandbox site,
+    with every agent pointed at the sandbox model. Answers what was created, skipped and refused."""
+    xml, config, title = args.get("xml"), args.get("config"), args.get("title")
+    error = _check_app(target_app)
+    if not error and (not isinstance(xml, str) or not xml.strip() or not isinstance(config, dict)):
+        error = "xml (text) and config (an object) are required."
+    if not error and title is not None and not isinstance(title, str):
+        error = "title must be text."
+    if not error:
+        try:
+            if len(xml) + len(json.dumps(config)) > LOAD_MAX_BYTES:
+                error = "the map and its records are too large to load."
+        except (TypeError, ValueError):
+            error = "config must be plain JSON data."
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    answer, error = _server_run(_LOAD_SCRIPT, {"xml": xml, "title": title, "config": config}, target_app, via_file=True)
+    if error:
+        return {"error": f"load_process_map: {error}"}
+    return _capped(answer, "created") if "created" in answer else answer
+
+
 def _value_problem(doctype, fields, filters, limit):
     """Why a get_value request is refused, or None. Only plain names and plain values reach the query."""
     if not isinstance(doctype, str) or not _DOCTYPE_NAME.match(doctype) or doctype in _VALUE_DENIED:
@@ -2277,8 +2360,66 @@ def get_value(target_app, args):
     return _capped(answer, "rows") if "rows" in answer else answer
 
 
+# Only a patch the app lists in its own patches.txt is run, so a name that is not there is refused before anything is imported.
+_PATCH_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    listed = set()
+    with open(frappe.get_app_path(os.environ["CALL_APP"], "patches.txt")) as fh:
+        for line in fh:
+            line = line.split("#")[0].strip()
+            if line and not line.startswith(("[", "execute:")):
+                listed.add(line)
+    if payload["patch"] not in listed:
+        out = {"refused": "%s is not listed in %s's patches.txt" % (payload["patch"], os.environ["CALL_APP"])}
+    else:
+        frappe.set_user("Administrator")
+        from frappe.modules.patch_handler import run_single
+        try:
+            run_single(patchmodule=payload["patch"], force=True)
+            frappe.db.commit()
+            out = {"ran": payload["patch"]}
+        except Exception as exc:
+            frappe.db.rollback()
+            out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+_PATCHES_RUN = {}  # run id -> the patches already run on that run's site: a patch runs once per run
+
+
+def run_patch(target_app, args):
+    """Run one patch the app lists in patches.txt on the test site, once per run. An unlisted name is refused. A patch that raises
+    answers {"raised": {"type", "message"}}; read what it changed afterwards with get_value or a spec."""
+    patch = args.get("patch")
+    error = _check_app(target_app)
+    if not error and (not isinstance(patch, str) or not _METHOD.match(patch) or patch.split(".")[0] != target_app):
+        error = f"patch {patch!r} must be a dotted module path inside {target_app}."
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    done = _PATCHES_RUN.setdefault(args["run_id"], set())
+    if patch in done:
+        return {"error": f"{patch} already ran in this run; a patch runs once."}
+    answer, error = _server_run(_PATCH_SCRIPT, {"patch": patch}, target_app)
+    if error:
+        return {"error": f"run_patch: {error}"}
+    if answer.get("refused"):
+        return {"error": answer["refused"]}
+    done.add(patch)  # a patch that raised ran too: running it again on a half-changed site would hide what it did
+    return answer
+
+
 SPEC_TOOLS = {"write_spec": write_spec, "browser_snapshot": browser_snapshot, "trigger_job": trigger_job,
-              "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value}
+              "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value,
+              "load_process_map": load_process_map, "run_patch": run_patch}
 
 
 _TEST_FAILURE_LINE = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE)

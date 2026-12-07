@@ -1587,7 +1587,7 @@ class TestSpecs(TestingAgentCase):
     def test_the_helper_is_valid_javascript_that_loads_without_playwright_and_exports_the_documented_functions(self):
         run = self._node("const h = require('./frappe-helpers'); console.log(Object.keys(h).sort().join(','))")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.strip(), "assertStep,field,fillField,fillLink,loginAs,openForm,openList,saveForm,waitForDialog,waitForFrappeIdle,waitForPaint")
+        self.assertEqual(run.stdout.strip(), "assertStep,diff,field,fillField,fillLink,loginAs,openForm,openList,saveForm,waitForDialog,waitForFrappeIdle,waitForPaint")
 
     def test_login_posts_to_the_api_with_the_password_from_the_environment_and_a_refusal_never_shows_it(self):
         run = self._node(self.STUB_PAGE + "(async () => { await h.loginAs(page, 'a@b.test'); console.log(JSON.stringify(calls)); })();")
