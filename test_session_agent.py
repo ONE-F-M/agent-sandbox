@@ -240,6 +240,13 @@ class TestSlowCommands(SessionCase):
         self.assertEqual((target_app, args), ("processa", {"summary": "Did it."}))
         self.assertEqual((run_ctx["work_item_id"], run_ctx["work_item_description"], run_ctx["git_branch"]), ("WI-1", "Fix it.", "staging"))
 
+    def test_finalize_says_the_tests_failed_when_the_pull_request_opened_with_failing_tests(self):
+        session, _ = self._edited()
+        opened = {"pr_url": "https://github.com/o/r/pull/9", "tests_passed": False, "failing_tests": ["a > b"]}
+        with patch.object(srv, "_tool_open_pull_request", return_value=opened):
+            _status, result = session.execute(self._command(2, "finalize", "open_pull_request", args={"summary": "Did it."}))
+        self.assertEqual((result["pr_url"], result["tests_passed"], result["failing_tests"]), (opened["pr_url"], False, ["a > b"]))
+
     def test_finalize_leaves_one_commit_named_like_the_pull_request_title(self):
         session, _ = self._edited()
         session.execute(self._command(2, "tool", "write_file", args={"path": "processa/c.py", "content": "c\n"}))
