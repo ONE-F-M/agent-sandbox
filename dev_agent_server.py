@@ -49,6 +49,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -2127,6 +2128,25 @@ _VALUE_DENIED = frozenset({"__Auth", "OAuth Bearer Token", "OAuth Client", "Toke
 # Run in the bench's Python. Refuses before calling anything unless the method belongs to the app under test and is whitelisted,
 # so a spec cannot reach a helper that was never meant to be called from outside. A call that raises (a validation error, a
 # permission error) is an answer, not a failure: the type and message come back so a spec can assert on them.
+# Loads a process map and the records it references with Processa's own map_loader, as Administrator, inside the sandbox site.
+_LOAD_SCRIPT = """
+import json, os, frappe
+with open(os.environ["CALL_PAYLOAD_FILE"]) as fh:
+    payload = json.load(fh)
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    frappe.set_user("Administrator")
+    from processa.agents_sandbox.map_loader import load
+    out = json.loads(json.dumps(load(payload), default=str))
+except Exception as exc:
+    frappe.db.rollback()
+    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
 _CALL_SCRIPT = """
 import json, os, frappe
 payload = json.loads(os.environ["CALL_PAYLOAD"])
@@ -2183,9 +2203,21 @@ print("CALL_JSON=" + json.dumps(out))
 """
 
 
-def _server_run(script, payload, target_app):
-    """Run one of the scripts above in the bench's Python. Returns (parsed answer, error)."""
-    env = {**os.environ, "SANDBOX_SITE": SITE_NAME, "CALL_APP": target_app, "CALL_PAYLOAD": json.dumps(payload)}
+def _server_run(script, payload, target_app, via_file=False):
+    """Run one of the scripts above in the bench's Python. Returns (parsed answer, error). A payload too big for an environment
+    variable (via_file) goes in a temporary file whose path the script reads from CALL_PAYLOAD_FILE."""
+    env = {**os.environ, "SANDBOX_SITE": SITE_NAME, "CALL_APP": target_app}
+    if not via_file:
+        return _run_script(script, {**env, "CALL_PAYLOAD": json.dumps(payload)})
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(payload, fh)
+    try:
+        return _run_script(script, {**env, "CALL_PAYLOAD_FILE": fh.name})
+    finally:
+        os.remove(fh.name)
+
+
+def _run_script(script, env):
     run = _exec([f"{BENCH_DIR}/env/bin/python", "-c", script], env=env, cwd=f"{BENCH_DIR}/sites", timeout=CALL_TIMEOUT_SECONDS)
     if run.returncode == 124:
         return None, f"it did not finish within {CALL_TIMEOUT_SECONDS} seconds"
@@ -2238,6 +2270,35 @@ def call_method(target_app, args):
     return _capped(answer, "result") if "result" in answer else answer
 
 
+LOAD_MAX_BYTES = 2_100_000
+
+
+def load_process_map(target_app, args):
+    """Load a process map (its XML and the export of what it references, fetched from the BA site by Processa) into the sandbox site,
+    with every agent pointed at the sandbox model. Answers what was created, skipped and refused."""
+    xml, config, title = args.get("xml"), args.get("config"), args.get("title")
+    error = _check_app(target_app)
+    if not error and (not isinstance(xml, str) or not xml.strip() or not isinstance(config, dict)):
+        error = "xml (text) and config (an object) are required."
+    if not error and title is not None and not isinstance(title, str):
+        error = "title must be text."
+    if not error:
+        try:
+            if len(xml) + len(json.dumps(config)) > LOAD_MAX_BYTES:
+                error = "the map and its records are too large to load."
+        except (TypeError, ValueError):
+            error = "config must be plain JSON data."
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    answer, error = _server_run(_LOAD_SCRIPT, {"xml": xml, "title": title, "config": config}, target_app, via_file=True)
+    if error:
+        return {"error": f"load_process_map: {error}"}
+    return _capped(answer, "created") if "created" in answer else answer
+
+
 def _value_problem(doctype, fields, filters, limit):
     """Why a get_value request is refused, or None. Only plain names and plain values reach the query."""
     if not isinstance(doctype, str) or not _DOCTYPE_NAME.match(doctype) or doctype in _VALUE_DENIED:
@@ -2278,7 +2339,8 @@ def get_value(target_app, args):
 
 
 SPEC_TOOLS = {"write_spec": write_spec, "browser_snapshot": browser_snapshot, "trigger_job": trigger_job,
-              "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value}
+              "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value,
+              "load_process_map": load_process_map}
 
 
 _TEST_FAILURE_LINE = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE)
