@@ -426,6 +426,17 @@ class TestRunCommand(SessionCase):
             {"file": "frontend/src/a.js", "line": 7, "column": 5, "message": "'x' is defined but never used.", "rule": "no-unused-vars"},
         )
 
+    def test_lint_output_tail_is_one_plain_line_per_problem_not_the_json_report(self):
+        report = [{"filePath": os.path.join(self.app, "src/views/HomePage.vue"), "messages": [
+            {"ruleId": "vue/no-unused-vars", "severity": 2, "message": "'x' is defined but never used.", "line": 12, "column": 3}]}]
+        self.output, self.rc = "yarn run v1.22\n" + json.dumps(report) + "\nerror Command failed with exit code 1.\n", 1
+        result = self._run("yarn_lint")[1]
+        self.assertEqual(result["output_tail"], "src/views/HomePage.vue:12 vue/no-unused-vars 'x' is defined but never used.")
+        self.output, self.rc = "[]\n", 0
+        self.assertEqual(self._run("yarn_lint")[1]["output_tail"], "No lint problems.")
+        self.output = "[eslint crashed\n"
+        self.assertEqual(self._run("yarn_lint")[1]["output_tail"], "[eslint crashed")
+
     def test_lint_problems_are_capped_at_50_and_are_none_when_the_output_is_not_json(self):
         report = [{"filePath": os.path.join(self.app, "frontend/b.js"), "messages": [{"ruleId": "r", "message": "m", "line": n, "column": 1} for n in range(80)]}]
         self.output, self.rc = json.dumps(report), 1

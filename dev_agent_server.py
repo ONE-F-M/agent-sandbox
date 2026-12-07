@@ -2468,6 +2468,11 @@ def run_command(target_app, args):
         result["message"] = f"{name} stopped after {timeout} seconds"
     if name == "yarn_lint":
         result["problems"] = _lint_problems(output, folder, app_dir)
+        if result["problems"] is not None:
+            # The raw tail is the end of a JSON report; the agent reads one line per problem instead.
+            result["output_tail"] = "\n".join(
+                f"{p['file']}:{p['line']} {p['rule']} {p['message']}" for p in result["problems"]
+            ) or "No lint problems."
     if name == "yarn_build":
         if len(_command_results) >= _TEST_RESULTS_KEPT:
             _command_results.pop(next(iter(_command_results)))
