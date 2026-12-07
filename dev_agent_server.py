@@ -2112,8 +2112,173 @@ def seed_context(target_app, args):
     return {"error": f"seed_context: {error}"} if error else context
 
 
+# --- Testing Agent: call a whitelisted server method, and read values, on the test site -------------------------------------------
+# A spec reaches server code only over HTTP. These two reach it directly: call one of the app's own whitelisted methods with
+# arguments, and read fields of records afterwards (for example after a controller action or a validation that refused).
+CALL_MAX_BYTES = 50_000  # the arguments of one call, as JSON
+CALL_ANSWER_BYTES = 20_000  # a result or the rows read; more than this is cut and says so
+CALL_TIMEOUT_SECONDS = 55  # a fast command answers within 60 seconds
+VALUE_MAX_ROWS = 50
+VALUE_MAX_FIELDS = 30
+_IDENTIFIER = re.compile(r"\A[A-Za-z_]\w{0,63}\Z")
+_FILTER_OPS = frozenset({"=", "!=", ">", "<", ">=", "<=", "like", "not like", "in", "not in", "is"})
+_VALUE_DENIED = frozenset({"__Auth", "OAuth Bearer Token", "OAuth Client", "Token Cache", "Social Login Key", "Connected App"})
+
+# Run in the bench's Python. Refuses before calling anything unless the method belongs to the app under test and is whitelisted,
+# so a spec cannot reach a helper that was never meant to be called from outside. A call that raises (a validation error, a
+# permission error) is an answer, not a failure: the type and message come back so a spec can assert on them.
+_CALL_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    method = payload["method"]
+    if method.split(".")[0] != os.environ["CALL_APP"]:
+        out = {"refused": "%s is not a method of the app under test" % method}
+    else:
+        frappe.set_user(payload["user"])
+        try:
+            fn = frappe.get_attr(method)
+        except Exception:
+            fn = None
+        if fn is None:
+            out = {"refused": "%s was not found" % method}
+        else:
+            try:
+                frappe.is_whitelisted(fn)
+            except frappe.PermissionError:
+                out = {"refused": "%s is not whitelisted, so it is refused" % method}
+            else:
+                try:
+                    value = fn(**payload["kwargs"])
+                    frappe.db.commit()
+                    out = {"result": json.loads(json.dumps(value, default=str))}
+                except Exception as exc:
+                    frappe.db.rollback()
+                    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+
+# Read only: frappe.get_all as Administrator, so what a spec sees is what is stored, not what a role may list.
+_VALUE_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    frappe.set_user("Administrator")
+    rows = frappe.get_all(payload["doctype"], filters=payload["filters"], fields=payload["fields"],
+                          limit_page_length=payload["limit"], order_by="creation desc")
+    out = {"rows": json.loads(json.dumps(rows, default=str))}
+except Exception as exc:
+    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+
+
+def _server_run(script, payload, target_app):
+    """Run one of the scripts above in the bench's Python. Returns (parsed answer, error)."""
+    env = {**os.environ, "SANDBOX_SITE": SITE_NAME, "CALL_APP": target_app, "CALL_PAYLOAD": json.dumps(payload)}
+    run = _exec([f"{BENCH_DIR}/env/bin/python", "-c", script], env=env, cwd=f"{BENCH_DIR}/sites", timeout=CALL_TIMEOUT_SECONDS)
+    if run.returncode == 124:
+        return None, f"it did not finish within {CALL_TIMEOUT_SECONDS} seconds"
+    line = next((l for l in (run.stdout or "").splitlines() if l.startswith("CALL_JSON=")), None)
+    if run.returncode != 0 or not line:
+        return None, f"the sandbox site could not run it: {_tail(run)}"
+    return json.loads(line[len("CALL_JSON="):]), None
+
+
+def _capped(answer, key):
+    """The answer, or a cut preview of answers[key] when its JSON is over CALL_ANSWER_BYTES."""
+    text = json.dumps(answer[key])
+    if len(text) <= CALL_ANSWER_BYTES:
+        return answer
+    return {**{k: v for k, v in answer.items() if k != key}, f"{key}_preview": text[:CALL_ANSWER_BYTES], "truncated": True}
+
+
+def call_method(target_app, args):
+    """Call one whitelisted method of the app under test with keyword arguments, as a role's test user (Administrator when no role).
+    A method outside the app, or not whitelisted, is refused. A call that raises answers {"raised": {"type", "message"}}."""
+    method, kwargs, role = args.get("method"), args.get("kwargs") or {}, args.get("role")
+    error = _check_app(target_app)
+    if not error and (not isinstance(method, str) or not _METHOD.match(method) or method.split(".")[0] != target_app):
+        error = f"method {method!r} must be a dotted path inside {target_app}."
+    if not error and (not isinstance(kwargs, dict) or not all(isinstance(k, str) and _IDENTIFIER.match(k) for k in kwargs)):
+        error = "kwargs must be an object whose keys are plain argument names."
+    if not error:
+        try:
+            if len(json.dumps(kwargs)) > CALL_MAX_BYTES:
+                error = f"the arguments are over {CALL_MAX_BYTES // 1000} KB."
+        except (TypeError, ValueError):
+            error = "kwargs must be plain JSON data."
+    if not error and role is not None and not isinstance(role, str):
+        error = "role must be a role name."
+    if error:
+        return {"error": error}
+    marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    user = "Administrator"
+    if role:
+        user = next((u["email"] for u in marker.get("users", []) if u.get("role") == role), None)
+        if not user:
+            return {"error": f"role {role!r} has no test user for this run."}
+    answer, error = _server_run(_CALL_SCRIPT, {"method": method, "kwargs": kwargs, "user": user}, target_app)
+    if error:
+        return {"error": f"call_method: {error}"}
+    if answer.get("refused"):
+        return {"error": answer["refused"]}
+    return _capped(answer, "result") if "result" in answer else answer
+
+
+def _value_problem(doctype, fields, filters, limit):
+    """Why a get_value request is refused, or None. Only plain names and plain values reach the query."""
+    if not isinstance(doctype, str) or not _DOCTYPE_NAME.match(doctype) or doctype in _VALUE_DENIED:
+        return "doctype must be a DocType name that may be read."
+    if not isinstance(fields, list) or not fields or len(fields) > VALUE_MAX_FIELDS or not all(isinstance(f, str) and _IDENTIFIER.match(f) for f in fields):
+        return f"fields must be a list of 1 to {VALUE_MAX_FIELDS} plain field names."
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= VALUE_MAX_ROWS:
+        return f"limit must be a whole number from 1 to {VALUE_MAX_ROWS}."
+    if not isinstance(filters, dict) or len(filters) > 20:
+        return "filters must be an object with at most 20 fields."
+    plain = (str, int, float, bool, type(None))
+    for key, value in filters.items():
+        if not isinstance(key, str) or not _IDENTIFIER.match(key):
+            return f"filter field {key!r} is not a plain field name."
+        if isinstance(value, list):
+            operator, operand = value if len(value) == 2 else (None, None)
+            ok = operator in _FILTER_OPS and (isinstance(operand, plain) or (isinstance(operand, list) and len(operand) <= 50 and all(isinstance(o, plain) for o in operand)))
+            if not ok:
+                return f"filter {key!r} must be a value or [operator, value] with an operator from {sorted(_FILTER_OPS)}."
+        elif not isinstance(value, plain):
+            return f"filter {key!r} must be a plain value or [operator, value]."
+    return None
+
+
+def get_value(target_app, args):
+    """Read fields of up to 50 records of a DocType on the test site, newest first. Read only. Answers {"rows": [...]}."""
+    doctype, fields, filters, limit = args.get("doctype"), args.get("fields"), args.get("filters") or {}, args.get("limit", 20)
+    error = _check_app(target_app) or _value_problem(doctype, fields, filters, limit)
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    answer, error = _server_run(_VALUE_SCRIPT, {"doctype": doctype, "fields": fields, "filters": filters, "limit": limit}, target_app)
+    if error:
+        return {"error": f"get_value: {error}"}
+    return _capped(answer, "rows") if "rows" in answer else answer
+
+
 SPEC_TOOLS = {"write_spec": write_spec, "browser_snapshot": browser_snapshot, "trigger_job": trigger_job,
-              "seed_docs": seed_docs, "seed_context": seed_context}
+              "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value}
 
 
 _TEST_FAILURE_LINE = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE)
