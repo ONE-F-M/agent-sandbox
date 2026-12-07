@@ -18,8 +18,8 @@ test('the Process Designer opens for a map', async ({ browser, baseURL }) => {
   const maps = (await found.json()).data || [];
   test.skip(!maps.length, 'there is no map on the baked site to open');
 
-  const { name, process } = maps[0];
-  const response = await page.goto(`/processa/process/${encodeURIComponent(process || name)}/diagram/${encodeURIComponent(name)}`);
+  const { name, process: processName } = maps[0];  // not `process`: that would hide Node's process inside this test
+  const response = await page.goto(`/processa/process/${encodeURIComponent(processName || name)}/diagram/${encodeURIComponent(name)}`);
   expect(response.ok(), 'the designer route did not answer').toBeTruthy();
   await expect(page.locator('.djs-container')).toBeVisible({ timeout: 60000 });
 
