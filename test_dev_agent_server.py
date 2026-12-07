@@ -2196,6 +2196,39 @@ class TestPrBodyFollowsTheTemplate(unittest.TestCase):
         self.assertIn("## Files changed\n\n- `a.py`", body)
         self.assertIn("## Testing", body)
 
+    def _open(self, summary):
+        run_ctx = {"git_branch": "staging", "work_item_description": "Fix it.", "github_token": "t", "correlation_id": "c"}
+        with patch.object(srv, "BENCH_DIR", self.bench_dir), patch.object(
+            srv, "_collect_changed_files", return_value={"a.py": "x"}
+        ), patch.object(srv, "_tree_fingerprint", return_value="tree-1"), patch.object(
+            srv, "_tests_for_tree", return_value=(True, "", "", [])
+        ), patch.object(srv, "_open_pr", return_value=("https://github.com/x/y/pull/1", None)) as open_pr, patch.object(
+            srv, "_template_asked", set()
+        ) as asked:
+            first = srv._tool_open_pull_request("processa", {"summary": summary}, run_ctx)
+            second = srv._tool_open_pull_request("processa", {"summary": summary}, run_ctx)
+        return first, second, open_pr, asked
+
+    def test_a_summary_without_the_template_headings_is_sent_back_once_to_fill_it(self):
+        self._write(".github/pull_request_template.md", _TEMPLATE)
+        first, second, open_pr, _ = self._open("Changed a.py to fix it.")
+        self.assertTrue(first["error"].startswith(srv.PR_TEMPLATE_REFUSAL))
+        self.assertIn(".github/pull_request_template.md", first["error"])
+        self.assertEqual(second["pr_url"], "https://github.com/x/y/pull/1")
+        open_pr.assert_called_once()
+
+    def test_a_summary_under_the_template_headings_opens_the_pull_request_first_time(self):
+        self._write("pull_request_template.md", _TEMPLATE)
+        first, _, open_pr, asked = self._open("## Describe your changes\n\nDid it.\n\n## Checklist\n\n- [x] Tests added")
+        self.assertEqual(first["pr_url"], "https://github.com/x/y/pull/1")
+        self.assertEqual(asked, set())
+        self.assertEqual(open_pr.call_count, 2)
+
+    def test_without_a_template_the_pull_request_opens_first_time(self):
+        first, _, open_pr, _ = self._open("Changed a.py to fix it.")
+        self.assertEqual(first["pr_url"], "https://github.com/x/y/pull/1")
+        self.assertEqual(open_pr.call_count, 2)
+
     def test_the_sandbox_arguments_are_not_in_the_body(self):
         for template in (None, _TEMPLATE):
             if template:

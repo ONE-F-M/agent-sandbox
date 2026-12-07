@@ -2534,6 +2534,10 @@ _test_results = {}
 _TEST_RESULTS_KEPT = 20
 # (target_app, tree fingerprint, command name) -> whether the command passed; only yarn_build is kept, in memory.
 _command_results = {}
+# (target_app, tree fingerprint) pairs whose pull request was already sent back once to fill the repo's template.
+_template_asked = set()
+# processa lets the next open_pull_request through when the last one failed with this text.
+PR_TEMPLATE_REFUSAL = "PR template not filled"
 
 
 def _head_commit(target_app):
@@ -2679,20 +2683,31 @@ def _heading_key(heading_line):
     return (match.group(1) if match else heading_line).strip().rstrip(":").strip().lower()
 
 
+def _pr_template(app_dir):
+    """(repo-relative path, text) of the target repo's pull_request_template.md (root, then .github/, then docs/), or ("", "")."""
+    for rel_path in _PR_TEMPLATE_PATHS:
+        try:
+            with open(os.path.join(app_dir, rel_path), "r", encoding="utf-8") as fh:
+                return rel_path, fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+    return "", ""
+
+
+def _unfilled_template_path(app_dir, summary):
+    """The template's path when the repo has one with headings and the summary uses none of them, else ""."""
+    rel_path, template = _pr_template(app_dir)
+    template_keys = {_heading_key(heading) for heading, _ in _md_sections(template)}
+    summary_keys = {_heading_key(heading) for heading, _ in _md_sections(summary)}
+    return rel_path if template_keys and not template_keys & summary_keys else ""
+
+
 def _pr_body(app_dir, summary, file_list, testing_section):
     """The pull request body. With a pull_request_template.md in the target repo (root, then .github/, then docs/) the
     body keeps the template's headings in order, filled from the summary; without one it is the summary. Either way
     it ends with the files changed and the testing section."""
     summary = (summary or "").strip() or "(the agent finished without a summary)"
-    template = ""
-    for rel_path in _PR_TEMPLATE_PATHS:
-        try:
-            with open(os.path.join(app_dir, rel_path), "r", encoding="utf-8") as fh:
-                template = fh.read()
-            break
-        except (OSError, UnicodeDecodeError):
-            continue
-    template_sections = _md_sections(template)
+    template_sections = _md_sections(_pr_template(app_dir)[1])
     tail = f"## Files changed\n\n{file_list}\n\n## Testing\n\n{testing_section}"
     if not template_sections:
         return f"{summary}\n\n{tail}"
@@ -3205,6 +3220,16 @@ def _tool_open_pull_request(target_app, args, run_ctx):
     files = _collect_changed_files(target_app, run_ctx["git_branch"])
     if not files:
         return {"error": f"The working branch has no changes against {run_ctx['git_branch']}. Make an edit first, then open the pull request."}
+    template_path = _unfilled_template_path(f"{BENCH_DIR}/apps/{target_app}", summary)
+    asked = (target_app, _tree_fingerprint(target_app)) if template_path else None
+    if asked and asked not in _template_asked:
+        _template_asked.add(asked)
+        return {"error": (
+            f"{PR_TEMPLATE_REFUSAL}: this repository has {template_path}. Read it with read_file, then call "
+            "open_pull_request again with the summary written under its exact headings, in its order. Fill every "
+            "section from the work order and your change, tick the checkboxes that apply, and write Not applicable "
+            "where a section does not fit. Leave out Files changed and Testing: they are added for you."
+        )}
     # Looked up before the tests run, so the tree is the one the build ran on.
     build = _command_results.get((target_app, _tree_fingerprint(target_app), "yarn_build"))
     passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, run_ctx["git_branch"])
