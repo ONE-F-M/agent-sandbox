@@ -277,6 +277,9 @@ class Session:
             body["pr_error"] = result["error"]
         if result.get("failing_tests"):
             body["failing_tests"] = result["failing_tests"]
+        # status says whether the PR opened; this says whether the tests passed, as the PR body does.
+        if "tests_passed" in result:
+            body["tests_passed"] = result["tests_passed"]
         return "ok", body
 
     def _close(self, command, timings):

@@ -1859,6 +1859,16 @@ class TestExtractFailingTests(unittest.TestCase):
         text = "TAP version 13\nok 1 - fine\n    not ok 2 - the button has a name\nnot ok 3 - the file\n"
         self.assertEqual(srv._extract_failing_tests(text), ["the button has a name", "the file"])
 
+    def test_finds_the_tests_vitest_reports_as_fail(self):
+        text = (
+            " ❯ tests/unit/example.spec.js (1 test | 1 failed) 12ms\n"
+            " FAIL  tests/unit/example.spec.js > HomePage.vue > renders home vue\n"
+            "AssertionError: expected 'Tab 1 page' to match /Home/\n"
+        )
+        self.assertEqual(
+            srv._extract_failing_tests(text), ["tests/unit/example.spec.js > HomePage.vue > renders home vue"]
+        )
+
     def test_stops_at_the_limit(self):
         text = "\n".join(f"FAIL: test_{i} (mod.TestCase)" for i in range(10))
         self.assertEqual(len(srv._extract_failing_tests(text, limit=3)), 3)

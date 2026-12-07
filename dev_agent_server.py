@@ -2283,6 +2283,8 @@ SPEC_TOOLS = {"write_spec": write_spec, "browser_snapshot": browser_snapshot, "t
 
 _TEST_FAILURE_LINE = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE)
 _NODE_FAILURE_LINE = re.compile(r"^\s*not ok \d+ - (.+)$", re.MULTILINE)
+# vitest: " FAIL  tests/unit/example.spec.js > HomePage.vue > renders home vue"
+_VITEST_FAILURE_LINE = re.compile(r"^\s*FAIL\s+(\S.*?)\s*$", re.MULTILINE)
 
 
 def _extract_failing_tests(*texts, limit=50):
@@ -2296,7 +2298,11 @@ def _extract_failing_tests(*texts, limit=50):
     names = []
     seen = set()
     for text in texts:
-        for match in (*_TEST_FAILURE_LINE.finditer(text or ""), *_NODE_FAILURE_LINE.finditer(text or "")):
+        for match in (
+            *_TEST_FAILURE_LINE.finditer(text or ""),
+            *_NODE_FAILURE_LINE.finditer(text or ""),
+            *_VITEST_FAILURE_LINE.finditer(text or ""),
+        ):
             name = match.group(1).strip()
             if name and name not in seen:
                 seen.add(name)
@@ -3396,6 +3402,8 @@ def run_single_action_job(payload):
             body["pr_error"] = result["error"]
         if result.get("failing_tests"):
             body["failing_tests"] = result["failing_tests"]
+        if "tests_passed" in result:
+            body["tests_passed"] = result["tests_passed"]
     else:
         # _validate_payload already restricts action to _SLOW_ACTIONS for
         # /run — reaching this means that set and this branch drifted apart.
