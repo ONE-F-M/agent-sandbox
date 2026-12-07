@@ -2338,9 +2338,66 @@ def get_value(target_app, args):
     return _capped(answer, "rows") if "rows" in answer else answer
 
 
+# Only a patch the app lists in its own patches.txt is run, so a name that is not there is refused before anything is imported.
+_PATCH_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    listed = set()
+    with open(frappe.get_app_path(os.environ["CALL_APP"], "patches.txt")) as fh:
+        for line in fh:
+            line = line.split("#")[0].strip()
+            if line and not line.startswith(("[", "execute:")):
+                listed.add(line)
+    if payload["patch"] not in listed:
+        out = {"refused": "%s is not listed in %s's patches.txt" % (payload["patch"], os.environ["CALL_APP"])}
+    else:
+        frappe.set_user("Administrator")
+        from frappe.modules.patch_handler import run_single
+        try:
+            run_single(patchmodule=payload["patch"], force=True)
+            frappe.db.commit()
+            out = {"ran": payload["patch"]}
+        except Exception as exc:
+            frappe.db.rollback()
+            out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+_PATCHES_RUN = {}  # run id -> the patches already run on that run's site: a patch runs once per run
+
+
+def run_patch(target_app, args):
+    """Run one patch the app lists in patches.txt on the test site, once per run. An unlisted name is refused. A patch that raises
+    answers {"raised": {"type", "message"}}; read what it changed afterwards with get_value or a spec."""
+    patch = args.get("patch")
+    error = _check_app(target_app)
+    if not error and (not isinstance(patch, str) or not _METHOD.match(patch) or patch.split(".")[0] != target_app):
+        error = f"patch {patch!r} must be a dotted module path inside {target_app}."
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    done = _PATCHES_RUN.setdefault(args["run_id"], set())
+    if patch in done:
+        return {"error": f"{patch} already ran in this run; a patch runs once."}
+    answer, error = _server_run(_PATCH_SCRIPT, {"patch": patch}, target_app)
+    if error:
+        return {"error": f"run_patch: {error}"}
+    if answer.get("refused"):
+        return {"error": answer["refused"]}
+    done.add(patch)  # a patch that raised ran too: running it again on a half-changed site would hide what it did
+    return answer
+
+
 SPEC_TOOLS = {"write_spec": write_spec, "browser_snapshot": browser_snapshot, "trigger_job": trigger_job,
               "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value,
-              "load_process_map": load_process_map}
+              "load_process_map": load_process_map, "run_patch": run_patch}
 
 
 _TEST_FAILURE_LINE = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE)
