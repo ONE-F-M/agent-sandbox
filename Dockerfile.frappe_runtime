@@ -168,5 +168,8 @@ RUN chown frappe:frappe /home/frappe/dev_agent_server.py /home/frappe/session_ag
 # WI-005137: Processa's model client answers with a fixed reply and never calls a provider. Set here, in the sandbox image only: nothing
 # on a Processa site can turn it on (processa_engine/agent_runtime/llm_stub.py reads this variable and nothing else).
 ENV SANDBOX_MODEL_STUB=1
+# WI-000328: where the Job session writes the settings that point the model client at Processa's live model proxy, only while a run asks
+# for it (the tool model_mode). Without that file the stub answers. Nothing on a Processa site can name another file.
+ENV SANDBOX_MODEL_PROXY_FILE=/home/frappe/.sandbox_model_proxy.json
 
 ENTRYPOINT ["/entrypoint.sh"]

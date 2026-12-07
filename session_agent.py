@@ -53,6 +53,17 @@ class SessionRefused(Exception):
     """Processa no longer accepts this session: it was closed, lost or never registered."""
 
 
+MODEL_PROXY_FILE_VAR = "SANDBOX_MODEL_PROXY_FILE"
+
+
+def clear_model_proxy():
+    """Remove the live-model settings file, if any: a session starts and ends on the stub."""
+    try:
+        os.remove(os.environ.get(MODEL_PROXY_FILE_VAR) or "")
+    except OSError:
+        pass
+
+
 class Processa:
     def __init__(self, base_url, session_id):
         self.base_url = base_url.rstrip("/")
@@ -190,8 +201,26 @@ class Session:
             status, result = "error", {"error": f"{type(exc).__name__}: {str(exc)[:400]}"}
         return status, {**result, "timings_ms": timings.report()}
 
+    def _model_mode(self, args):
+        """live: write the file that points the site's model client at Processa's proxy (url, session, key; readable by this user only).
+        stub: remove it. The file exists only while a run asked for a live model."""
+        path, mode = os.environ.get(MODEL_PROXY_FILE_VAR, ""), args.get("mode")
+        if not path:
+            return "error", {"error": "This image has no model proxy file set up."}
+        if mode == "stub":
+            clear_model_proxy()
+            return "ok", {"mode": "stub"}
+        if mode != "live":
+            return "error", {"error": "mode must be live or stub."}
+        settings = {"url": f"{self.client.base_url}{API}.model_step", "session": self.client.session_id, "key": self.client.key}
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(settings, fh)
+        return "ok", {"mode": "live"}
+
     def _tool(self, command, timings):
         args = command["payload"].get("args") or {}
+        if command["action"] == "model_mode":  # needs the session key, which the tool functions do not hold
+            return self._model_mode(args)
         if command["action"] in srv.SPEC_TOOLS:  # fast spec tools: never touch the checkout, so nothing is committed
             with timings.span("tool"):
                 result = srv.SPEC_TOOLS[command["action"]](self.target_app, args)
@@ -329,12 +358,15 @@ def main():
         return 1
     client.key = settings["session_key"]
     session = Session(client, settings)
+    clear_model_proxy()
     try:
         session.prepare()
         reason = session.run()
     except SessionRefused as exc:
         print(f"[session_agent] {exc}")
         return 1
+    finally:
+        clear_model_proxy()
     print(f"[session_agent] finished: {reason}")
     return 0
 
