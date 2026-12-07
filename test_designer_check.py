@@ -92,3 +92,13 @@ class TestWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDesignerSpecScope(unittest.TestCase):
+    def test_the_spec_never_declares_a_variable_called_process(self):
+        """`const { process } = ...` inside the test hides Node's process, so process.env above it throws before the test starts."""
+        import re
+
+        source = open(os.path.join(os.path.dirname(__file__), "browser_smoke", "designer.spec.js")).read()
+        self.assertIsNone(re.search(r"\b(const|let|var)\s*\{[^}]*\bprocess\b[^}:]*[,}]", source))
+        self.assertIsNone(re.search(r"\b(const|let|var)\s+process\b", source))
