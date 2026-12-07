@@ -182,7 +182,7 @@ class Session:
             handler = {
                 "tool": self._tool, "run_tests": self._run_tests, "finalize": self._finalize, "close": self._close,
                 "prepare_site": self._prepare_site, "checkout_pr_head": self._checkout_pr_head,
-                "run_specs": self._run_specs, "run_specs_on_base": self._run_specs_on_base,
+                "run_specs": self._run_specs, "run_specs_on_base": self._run_specs_on_base, "run_pr_tests": self._run_pr_tests,
                 "upload_videos": self._upload_videos, "run_command": self._run_command,
             }[command["kind"]]
             status, result = handler(command, timings)
@@ -244,6 +244,10 @@ class Session:
     def _run_specs(self, command, timings):
         with timings.span("run_specs"):
             return "ok", srv.run_specs(self.target_app, self._args(command))
+
+    def _run_pr_tests(self, command, timings):
+        with timings.span("run_pr_tests"):
+            return "ok", srv.run_pr_tests(self.target_app, self._args(command))
 
     def _upload_videos(self, command, timings):
         with timings.span("upload_videos"):

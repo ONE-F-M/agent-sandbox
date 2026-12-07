@@ -1593,6 +1593,46 @@ def run_specs(target_app, args):
     return _spec_result(run_id, results, code="head")
 
 
+_TEST_FILE = re.compile(r"(^|/)(test_[^/]+\.py|[^/]+\.test\.(m?js|ts))$")
+
+
+def run_pr_tests(target_app, args):
+    """Run the tests that cover the pull request's changed files, on the site started on the PR head (the run folder's prepared site),
+    and say whether the PR itself adds or changes a test. Python tests only: a frontend or mobile change answers no_tests. The tests share
+    the head site's database, so a run that also runs specs calls this after run_specs."""
+    run_id = args.get("run_id")
+    error = _check_run_id(run_id) or _check_app(target_app)
+    if error:
+        return _failed("validate", error)
+    prepared = _load_prepared(run_id)
+    if not prepared or "head_sha" not in prepared or not _ping():
+        return _failed("not_prepared", _NOT_PREPARED)
+    app_dir = f"{BENCH_DIR}/apps/{target_app}"
+    diff = _exec(["git", "diff", "--name-only", prepared["base_sha"], prepared["head_sha"]], cwd=app_dir)
+    if diff.returncode != 0:
+        return _failed("diff", "git diff of base against the pull request head failed", detail=_tail(diff))
+    paths = [p for p in diff.stdout.splitlines() if p]
+    tests_changed = [p for p in paths if _TEST_FILE.search(p)]
+    base = {"status": "pr_tests_run", "run_id": run_id, "pr_head_sha": prepared["head_sha"], "tests_changed": tests_changed[:50]}
+    modules = [] if target_app in PYTHON_TEST_APPS or target_app == MOBILE_APP else _test_modules_for(app_dir, paths)[:_MAX_TEST_MODULES]
+    if not modules:
+        return {**base, "outcome": "no_tests", "modules": [], "failing": []}
+    out = err = ""
+    failed = False
+    for module in modules:
+        run = _run(
+            f"cd {shlex.quote(BENCH_DIR)} && bench --site {shlex.quote(SITE_NAME)} run-tests --app {shlex.quote(target_app)} "
+            f"--module {shlex.quote(module)} --skip-before-tests",
+            timeout=1800,
+        )
+        out, err = out + run.stdout[-4000:], err + run.stderr[-4000:]
+        failed = failed or run.returncode != 0
+    failing = _extract_failing_tests(out, err)
+    # bench run-tests exits 0 when a test raises an error, so a named failing test fails the run (as _run_tests decides).
+    return {**base, "outcome": "failed" if failed or failing else "passed", "modules": modules, "failing": failing,
+            "stdout_tail": out[-1500:], "stderr_tail": err[-1500:]}
+
+
 def run_specs_on_base(target_app, args):
     """AC3: restore the snapshot, check the base code out, restart the server, run only the changed-behavior specs."""
     run_id = args.get("run_id")
