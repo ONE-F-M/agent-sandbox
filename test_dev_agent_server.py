@@ -1301,6 +1301,9 @@ class TestPrTitle(unittest.TestCase):
         result = srv._pr_title(title, "feat", "WI-1", "")
         self.assertLessEqual(len(result), 100)
 
+    def test_an_empty_title_and_description_give_update_the_code(self):
+        self.assertEqual(srv._pr_title("", "feat", "WI-1", ""), "feat: update the code")
+
     def test_the_type_is_fix_only_when_asked_for_fix_otherwise_feat(self):
         self.assertTrue(srv._pr_title("Thing", "fix", "WI-1", "").startswith("fix: "))
         self.assertTrue(srv._pr_title("Thing", "feat", "WI-1", "").startswith("feat: "))
