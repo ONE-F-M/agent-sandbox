@@ -91,11 +91,28 @@ else
     mysqld_safe --datadir=/var/lib/mysql &
 fi
 
-for i in {1..15}; do
-  [ -S /run/mysqld/mysqld.sock ] && break
-  echo 'MariaDB socket not ready, waiting...'
-  sleep 1
-done
+# MariaDB can die during a cold start (crash recovery of the baked data, a slow disk) and leave no socket.
+# Wait up to 30s; if the socket never shows, say why, kill what is left and start it once more.
+wait_for_mysql_socket() {
+  for i in {1..30}; do
+    [ -S /run/mysqld/mysqld.sock ] && return 0
+    echo 'MariaDB socket not ready, waiting...'
+    sleep 1
+  done
+  return 1
+}
+
+if ! wait_for_mysql_socket; then
+  echo "DEBUG: MariaDB socket did not appear in 30s. Last lines of its error log, then one restart."
+  tail -n 40 /var/lib/mysql/*.err /var/log/mysql/error.log 2>/dev/null || echo "DEBUG: no MariaDB error log file found."
+  pkill -9 mysqld_safe || true
+  pkill -9 mariadbd || true
+  pkill -9 mysqld || true
+  sleep 2
+  rm -f /run/mysqld/mysqld.sock || true
+  mysqld_safe --datadir=/var/lib/mysql &
+  wait_for_mysql_socket || echo "DEBUG: MariaDB socket still missing after the restart."
+fi
 
 echo "DEBUG: Testing root login..."
 if mysql -u root -p"${MYSQL_ROOT_PASSWORD}" -e "SELECT 1;"; then
