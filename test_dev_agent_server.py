@@ -1184,7 +1184,8 @@ class TestWorkItemIdThreading(unittest.TestCase):
         self.assertEqual(ref["ref"], "refs/heads/WI-002322")
         pr = next(b for m, u, b in sent if m == "POST" and u.endswith("/pulls"))
         self.assertEqual(pr["head"], "WI-002322")
-        self.assertTrue(pr["title"].startswith("feat(WI-002322): "))
+        self.assertTrue(pr["title"].startswith("feat: "))
+        self.assertNotIn("WI-002322", pr["title"])
         self.assertIn("Work Item: **WI-002322**", pr["body"])
 
     def test_without_a_work_item_id_nothing_changes(self):
@@ -1213,32 +1214,32 @@ class TestPrTitle(unittest.TestCase):
         title = "WI-004230: Work Item: WI-004230\nhttps://example.com/app/work-item/WI-004230"
         self.assertEqual(
             srv._pr_title(title, "fix", "WI-004230", "Stop the report crashing on empty rows.\nMore detail."),
-            "fix(WI-004230): Stop the report crashing on empty rows.",
+            "fix: Stop the report crashing on empty rows.",
         )
 
     def test_a_given_title_is_kept_in_type_scope_subject_form(self):
         self.assertEqual(
-            srv._pr_title("feat(WI-1): Add the export", "fix", "WI-1", "ignored"), "feat(WI-1): Add the export",
+            srv._pr_title("feat(WI-1): Add the export", "fix", "WI-1", "ignored"), "feat: Add the export",
         )
-        self.assertEqual(srv._pr_title("Add the export", None, "WI-1", ""), "feat(WI-1): Add the export")
+        self.assertEqual(srv._pr_title("Add the export", None, "WI-1", ""), "feat: Add the export")
 
-    def test_a_long_emoji_title_is_one_short_line_with_the_id_once(self):
+    def test_a_long_emoji_title_is_one_short_line_with_no_id(self):
         import unicodedata
 
         title = "\u26a0\ufe0f \U0001F680 WI-004230 " + "very long subject " * 20 + "\nsecond line"
         result = srv._pr_title(title, "fix", "WI-004230", "")
         self.assertLessEqual(len(result), 100)
-        self.assertTrue(result.startswith("fix(WI-004230): very long subject"))
+        self.assertTrue(result.startswith("fix: very long subject"))
         self.assertNotIn("\n", result)
-        self.assertEqual(result.count("WI-004230"), 1)
+        self.assertEqual(result.count("WI-004230"), 0)
         self.assertFalse([c for c in result if unicodedata.category(c) == "So" or c == "\ufe0f"])
 
     def test_the_type_is_fix_only_when_asked_for_fix_otherwise_feat(self):
-        self.assertTrue(srv._pr_title("Thing", "fix", "WI-1", "").startswith("fix(WI-1): "))
-        self.assertTrue(srv._pr_title("Thing", "feat", "WI-1", "").startswith("feat(WI-1): "))
-        self.assertTrue(srv._pr_title("Thing", "Bug", "WI-1", "").startswith("feat(WI-1): "))
-        self.assertTrue(srv._pr_title("Thing", None, "WI-1", "").startswith("feat(WI-1): "))
-        self.assertTrue(srv._pr_title("feat: Thing", "fix", "WI-1", "").startswith("feat(WI-1): "))
+        self.assertTrue(srv._pr_title("Thing", "fix", "WI-1", "").startswith("fix: "))
+        self.assertTrue(srv._pr_title("Thing", "feat", "WI-1", "").startswith("feat: "))
+        self.assertTrue(srv._pr_title("Thing", "Bug", "WI-1", "").startswith("feat: "))
+        self.assertTrue(srv._pr_title("Thing", None, "WI-1", "").startswith("feat: "))
+        self.assertTrue(srv._pr_title("feat: Thing", "fix", "WI-1", "").startswith("feat: "))
 
     def test_open_pull_request_passes_the_title_and_type_to_open_pr(self):
         run_ctx = {
