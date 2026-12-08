@@ -1296,7 +1296,7 @@ class TestPrTitle(unittest.TestCase):
         self.assertFalse([c for c in result if unicodedata.category(c) == "So" or c == "\ufe0f"])
 
     def test_a_300_character_title_is_cut_to_at_most_100_characters(self):
-        title = "Add the export of every report row to a spreadsheet " * 6
+        title = "word " * 60
         self.assertEqual(len(title), 300)
         result = srv._pr_title(title, "feat", "WI-1", "")
         self.assertLessEqual(len(result), 100)
