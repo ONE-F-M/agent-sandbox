@@ -2955,7 +2955,7 @@ def _pr_title(title, pr_type, work_item_id, description):
     title_type, subject = _pr_subject(_pr_first_line(title), work_item_id)
     if not subject:
         _ignored, subject = _pr_subject(_pr_first_line(description), work_item_id)
-    subject = subject or "update"
+    subject = subject or "update the code"
     requested = str(pr_type or "").strip().lower()
     kind = title_type or (requested if requested in ("feat", "fix") else "feat")
     prefix = f"{kind}: "
