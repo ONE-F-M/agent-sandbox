@@ -426,7 +426,8 @@ class TestScopedTests(unittest.TestCase):
         with patch.object(srv, "_changed_paths", return_value=["a"]), patch.object(
             srv, "_test_modules_for", return_value=["m.a", "m.b"]
         ), patch.object(srv, "_run", side_effect=[ok, bad]) as run:
-            passed, _out, _err, failing = srv._run_tests("processa", "staging")
+            passed, out, _err, failing = srv._run_tests("processa", "staging")
+        self.assertTrue(out.startswith("Test modules run: m.a"))
         self.assertEqual(run.call_count, 2)
         self.assertIn("--module m.a", run.call_args_list[0].args[0])
         self.assertFalse(passed)
@@ -1209,6 +1210,66 @@ class TestWorkItemIdThreading(unittest.TestCase):
         self.assertTrue(pr["title"].startswith("feat: "))
         self.assertNotIn("Work Item:", pr["body"])
 
+class TestPrTestingSection(unittest.TestCase):
+    def _open(self, **kwargs):
+        sent = []
+
+        def fake_request(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "GET" and "/git/ref/heads/" in url:
+                return {"object": {"sha": "base-sha"}}
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/ONE-F-M/processa/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "_repo_for_local_clone", return_value="ONE-F-M/processa"), patch.object(
+            srv, "_github_request", side_effect=fake_request
+        ), patch.object(srv, "_pending_paths", return_value={"a.py"}):
+            _url, err = srv._open_pr(
+                "processa", "staging", "Fix the thing.", {"a.py": "x"}, "gh-token", "corr-1", "changed a.py",
+                work_item_id="WI-1", **kwargs,
+            )
+        self.assertIsNone(err)
+        return next(b for m, u, b in sent if m == "POST" and u.endswith("/pulls"))
+
+    def test_failing_tests_are_listed_and_the_title_has_no_warning(self):
+        pr = self._open(
+            tests_passed=False, failing_tests=["test_b (m.B)"], stderr_tail="Traceback boom",
+            stdout="Test modules run: m.a, m.b\nFAIL: test_b (m.B)\n",
+        )
+        self.assertIn("Tests failed:", pr["body"])
+        self.assertIn("- test_b (m.B)", pr["body"])
+        self.assertIn("Traceback boom", pr["body"])
+        self.assertNotIn("Tests failed", pr["title"])
+        self.assertNotIn("\u26a0", pr["title"])
+        self.assertNotIn("\u26a0", pr["body"])
+
+    def test_passing_tests_say_which_modules_ran_and_that_they_passed(self):
+        pr = self._open(tests_passed=True, failing_tests=[], stdout="Test modules run: m.a, m.b\nOK\n")
+        self.assertIn("Tests passed.", pr["body"])
+        self.assertIn("Test modules run: m.a, m.b", pr["body"])
+
+    def test_no_tests_ran_is_not_reported_as_passed(self):
+        pr = self._open(
+            tests_passed=True, failing_tests=[],
+            stdout="No test file matches the changed files, so no tests ran.",
+        )
+        self.assertIn("No tests ran", pr["body"])
+        self.assertNotIn("Tests passed.", pr["body"])
+
+    def test_open_pull_request_passes_failing_tests_and_stdout_to_open_pr(self):
+        run_ctx = {
+            "git_branch": "staging", "work_item_description": "Fix it.", "work_item_id": "WI-1",
+            "github_token": "gh-token", "correlation_id": "corr-1",
+        }
+        with patch.object(srv, "_collect_changed_files", return_value={"a.py": "x"}), patch.object(
+            srv, "_tests_for_tree", return_value=(False, "Test modules run: m.a\n", "err", ["test_b (m.B)"])
+        ), patch.object(srv, "_open_pr", return_value=("https://github.com/x/y/pull/1", None)) as open_pr:
+            srv._tool_open_pull_request("processa", {"summary": "s"}, run_ctx)
+        self.assertEqual(open_pr.call_args.kwargs["failing_tests"], ["test_b (m.B)"])
+        self.assertEqual(open_pr.call_args.kwargs["stdout"], "Test modules run: m.a\n")
+
+
 class TestPrTitle(unittest.TestCase):
     def test_the_7472_text_gives_the_description_as_subject_with_no_id_link_or_label(self):
         title = "WI-004230: Work Item: WI-004230\nhttps://example.com/app/work-item/WI-004230"
@@ -1799,6 +1860,16 @@ class TestExtractFailingTests(unittest.TestCase):
         text = "TAP version 13\nok 1 - fine\n    not ok 2 - the button has a name\nnot ok 3 - the file\n"
         self.assertEqual(srv._extract_failing_tests(text), ["the button has a name", "the file"])
 
+    def test_finds_the_tests_vitest_reports_as_fail(self):
+        text = (
+            " ❯ tests/unit/example.spec.js (1 test | 1 failed) 12ms\n"
+            " FAIL  tests/unit/example.spec.js > HomePage.vue > renders home vue\n"
+            "AssertionError: expected 'Tab 1 page' to match /Home/\n"
+        )
+        self.assertEqual(
+            srv._extract_failing_tests(text), ["tests/unit/example.spec.js > HomePage.vue > renders home vue"]
+        )
+
     def test_stops_at_the_limit(self):
         text = "\n".join(f"FAIL: test_{i} (mod.TestCase)" for i in range(10))
         self.assertEqual(len(srv._extract_failing_tests(text, limit=3)), 3)
@@ -2065,3 +2136,116 @@ class TestParseReport(unittest.TestCase):
         (entry,) = srv._parse_report(_report(("AC1: x", "expected", skip)))
         self.assertEqual(entry["status"], "passed")
         self.assertNotIn("reason", entry)
+
+
+_TEMPLATE = "## Describe your changes\n\n<!-- say what -->\n\n## Checklist\n\n- [ ] Tests added\n"
+_SANDBOX_ARGS = "Sandbox arguments - pass these EXACT values on every sandbox tool call: target_app: x"
+
+
+class TestPrBodyFollowsTheTemplate(unittest.TestCase):
+    def setUp(self):
+        self.bench_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.bench_dir, ignore_errors=True)
+        self.app_dir = os.path.join(self.bench_dir, "apps", "processa")
+        os.makedirs(self.app_dir)
+
+    def _write(self, rel_path, text):
+        path = os.path.join(self.app_dir, rel_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def _body(self, description="Fix the thing.", report="Changed a.py to fix it."):
+        sent = []
+
+        def fake_request(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "GET" and "/git/ref/heads/" in url:
+                return {"object": {"sha": "base-sha"}}
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/ONE-F-M/processa/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "BENCH_DIR", self.bench_dir), patch.object(
+            srv, "_repo_for_local_clone", return_value="ONE-F-M/processa"
+        ), patch.object(srv, "_github_request", side_effect=fake_request), patch.object(
+            srv, "_pending_paths", return_value={"a.py"}
+        ):
+            _, err = srv._open_pr(
+                "processa", "staging", description, {"a.py": "x"}, "gh-token", "corr-1", report,
+                work_item_id="WI-1",
+            )
+        self.assertIsNone(err)
+        return next(b for m, u, b in sent if m == "POST" and u.endswith("/pulls"))["body"]
+
+    def test_a_root_template_gives_its_headings_in_order_with_the_summary_under_describe(self):
+        self._write("pull_request_template.md", _TEMPLATE)
+        body = self._body()
+        self.assertLess(body.index("## Describe your changes"), body.index("## Checklist"))
+        self.assertLess(body.index("## Checklist"), body.index("## Files changed"))
+        self.assertLess(body.index("## Files changed"), body.index("## Testing"))
+        describe = body.split("## Describe your changes")[1].split("## Checklist")[0]
+        self.assertIn("Changed a.py to fix it.", describe)
+        self.assertIn("- [ ] Tests added", body)  # a heading the summary lacks keeps the template's text
+        self.assertIn("Work Item: **WI-1**", body)
+
+    def test_a_template_in_dot_github_is_used(self):
+        self._write(".github/pull_request_template.md", _TEMPLATE)
+        body = self._body()
+        self.assertIn("## Describe your changes\n\nChanged a.py to fix it.", body)
+
+    def test_a_summary_section_with_the_same_heading_fills_that_heading(self):
+        self._write("pull_request_template.md", _TEMPLATE)
+        body = self._body(report="## checklist\n\n- [x] Tests added\n\n## Describe your changes\n\nDid it.")
+        self.assertIn("## Describe your changes\n\nDid it.", body)
+        self.assertIn("## Checklist\n\n- [x] Tests added", body)
+
+    def test_without_a_template_the_body_is_the_summary_and_the_files_changed(self):
+        body = self._body()
+        self.assertTrue(body.startswith("Work Item: **WI-1**"))
+        self.assertIn("Changed a.py to fix it.", body)
+        self.assertIn("## Files changed\n\n- `a.py`", body)
+        self.assertIn("## Testing", body)
+
+    def _open(self, summary):
+        run_ctx = {"git_branch": "staging", "work_item_description": "Fix it.", "github_token": "t", "correlation_id": "c"}
+        with patch.object(srv, "BENCH_DIR", self.bench_dir), patch.object(
+            srv, "_collect_changed_files", return_value={"a.py": "x"}
+        ), patch.object(srv, "_tree_fingerprint", return_value="tree-1"), patch.object(
+            srv, "_tests_for_tree", return_value=(True, "", "", [])
+        ), patch.object(srv, "_open_pr", return_value=("https://github.com/x/y/pull/1", None)) as open_pr, patch.object(
+            srv, "_template_asked", set()
+        ) as asked:
+            first = srv._tool_open_pull_request("processa", {"summary": summary}, run_ctx)
+            second = srv._tool_open_pull_request("processa", {"summary": summary}, run_ctx)
+        return first, second, open_pr, asked
+
+    def test_a_summary_without_the_template_headings_is_sent_back_once_to_fill_it(self):
+        self._write(".github/pull_request_template.md", _TEMPLATE)
+        first, second, open_pr, _ = self._open("Changed a.py to fix it.")
+        self.assertTrue(first["error"].startswith(srv.PR_TEMPLATE_REFUSAL))
+        self.assertIn(".github/pull_request_template.md", first["error"])
+        self.assertEqual(second["pr_url"], "https://github.com/x/y/pull/1")
+        open_pr.assert_called_once()
+
+    def test_a_summary_under_the_template_headings_opens_the_pull_request_first_time(self):
+        self._write("pull_request_template.md", _TEMPLATE)
+        first, _, open_pr, asked = self._open("## Describe your changes\n\nDid it.\n\n## Checklist\n\n- [x] Tests added")
+        self.assertEqual(first["pr_url"], "https://github.com/x/y/pull/1")
+        self.assertEqual(asked, set())
+        self.assertEqual(open_pr.call_count, 2)
+
+    def test_without_a_template_the_pull_request_opens_first_time(self):
+        first, _, open_pr, _ = self._open("Changed a.py to fix it.")
+        self.assertEqual(first["pr_url"], "https://github.com/x/y/pull/1")
+        self.assertEqual(open_pr.call_count, 2)
+
+    def test_the_sandbox_arguments_are_not_in_the_body(self):
+        for template in (None, _TEMPLATE):
+            if template:
+                self._write("pull_request_template.md", template)
+            body = self._body(description=_SANDBOX_ARGS)
+            self.assertNotIn("Sandbox arguments", body)
+            self.assertNotIn("EXACT values", body)
+            self.assertNotIn("## Work order", body)
+            self.assertNotIn("Opened automatically", body)

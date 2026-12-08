@@ -77,6 +77,7 @@ class SessionCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         srv._test_results.clear()
+        srv._command_results.clear()
 
     def _session(self, commands=(), **settings):
         client = FakeClient(commands)
@@ -239,6 +240,13 @@ class TestSlowCommands(SessionCase):
         self.assertEqual((target_app, args), ("processa", {"summary": "Did it."}))
         self.assertEqual((run_ctx["work_item_id"], run_ctx["work_item_description"], run_ctx["git_branch"]), ("WI-1", "Fix it.", "staging"))
 
+    def test_finalize_says_the_tests_failed_when_the_pull_request_opened_with_failing_tests(self):
+        session, _ = self._edited()
+        opened = {"pr_url": "https://github.com/o/r/pull/9", "tests_passed": False, "failing_tests": ["a > b"]}
+        with patch.object(srv, "_tool_open_pull_request", return_value=opened):
+            _status, result = session.execute(self._command(2, "finalize", "open_pull_request", args={"summary": "Did it."}))
+        self.assertEqual((result["pr_url"], result["tests_passed"], result["failing_tests"]), (opened["pr_url"], False, ["a > b"]))
+
     def test_finalize_leaves_one_commit_named_like_the_pull_request_title(self):
         session, _ = self._edited()
         session.execute(self._command(2, "tool", "write_file", args={"path": "processa/c.py", "content": "c\n"}))
@@ -309,6 +317,201 @@ class TestSlowCommands(SessionCase):
         self.assertEqual(status, "error")
         self.assertIn("git push", result["error"])
         self.assertTrue(session.unpushed)
+
+
+class FakeProc:
+    def __init__(self, output, returncode, pid=4242):
+        self.output, self.returncode, self.pid = output, returncode, pid
+
+    def communicate(self, timeout=None):
+        return self.output, None
+
+
+class TestRunCommand(SessionCase):
+    """The sandbox command tool: yarn install only, from an allowed list, with bounded output."""
+
+    def setUp(self):
+        super().setUp()
+        self.session, _ = self._session()
+        for name, text in (("frontend/package.json", "{}\n"), ("frontend/yarn.lock", "# old\n")):
+            path = os.path.join(self.app, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(text)
+        git(self.app, "add", "-A")
+        git(self.app, "commit", "-q", "-m", "yarn files")
+        self.spawned, self.output, self.rc, self.new_lock = [], "added 1 package\n", 0, "# new\n"
+        patcher = patch.object(srv, "_spawn", side_effect=self._fake_spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _fake_spawn(self, argv, **kwargs):
+        self.spawned.append((argv, kwargs))
+        if self.new_lock is not None:
+            with open(os.path.join(kwargs["cwd"], "yarn.lock"), "w") as fh:
+                fh.write(self.new_lock)
+        return FakeProc(self.output, self.rc)
+
+    def _run(self, command="yarn_install", path="frontend"):
+        return self.session.execute(self._command(1, "run_command", command, args={"command": command, "path": path}))
+
+    def test_a_rewritten_lockfile_is_committed_and_reaches_origin_at_the_checkpoint(self):
+        status, result = self._run()
+        self.assertEqual((status, result["status"], result["exit_code"], result["changed"]), ("ok", "command_passed", 0, "frontend/yarn.lock"))
+        argv, kwargs = self.spawned[0]
+        self.assertEqual(argv, ["yarn", "install"])
+        self.assertEqual(kwargs["cwd"], os.path.join(self.app, "frontend"))
+        self.assertEqual(kwargs["env"]["COREPACK_ENABLE_DOWNLOAD_PROMPT"], "0")
+        self.assertIn("run_command via Dev Agent", git(self.app, "log", "-1", "--format=%s"))
+        self.assertNotIn("frontend/yarn.lock", git(self.origin, "ls-tree", "-r", "--name-only", "WI-1"))
+        self.session.checkpoint()
+        self.assertEqual(self._pushed("frontend/yarn.lock"), "# new")
+
+    def test_an_install_that_leaves_the_lockfile_alone_commits_nothing(self):
+        self.new_lock = None
+        _status, result = self._run()
+        self.assertNotIn("changed", result)
+        self.assertFalse(self.session.unpushed)
+
+    def test_the_check_variant_uses_the_flag_of_the_yarn_in_the_folder(self):
+        self._run("yarn_install_check")
+        self.assertEqual(self.spawned[-1][0], ["yarn", "install", "--frozen-lockfile"])
+        with open(os.path.join(self.app, "frontend/.yarnrc.yml"), "w") as fh:
+            fh.write("nodeLinker: node-modules\n")
+        self._run("yarn_install_check")
+        self.assertEqual(self.spawned[-1][0], ["corepack", "yarn@3.8.7", "install", "--immutable"])
+
+    def test_a_command_that_is_not_allowed_is_refused_and_nothing_runs(self):
+        status, result = self._run("rm")
+        self.assertEqual(status, "error")
+        self.assertIn("not allowed", result["error"])
+        self.assertIn("yarn_install", result["error"])
+        self.assertEqual(self.spawned, [])
+
+    def test_a_folder_outside_the_app_or_without_package_json_is_refused(self):
+        for path in ("..", "processa"):
+            status, result = self._run(path=path)
+            self.assertEqual(status, "error")
+        self.assertEqual(self.spawned, [])
+
+    def test_a_failed_install_returns_the_last_60_lines_and_the_exit_code(self):
+        self.output, self.rc = "".join(f"line {n}\n" for n in range(1, 201)), 1
+        status, result = self._run()
+        self.assertEqual((status, result["status"], result["exit_code"], result["timed_out"]), ("ok", "command_failed", 1, False))
+        lines = result["output_tail"].splitlines()
+        self.assertEqual((len(lines), lines[0], lines[-1]), (60, "line 141", "line 200"))
+
+    def test_the_output_is_cut_to_4000_characters(self):
+        self.output, self.rc = ("x" * 100 + "\n") * 59 + "y" * 9000 + "\n", 1
+        _status, result = self._run()
+        self.assertEqual(len(result["output_tail"]), 4000)
+
+    def test_a_command_that_runs_too_long_is_killed_and_reported_as_exit_124(self):
+        class Hung(FakeProc):
+            def communicate(self, timeout=None):
+                if not getattr(self, "killed", False):
+                    raise subprocess.TimeoutExpired("yarn", timeout)
+                return "partial\n", None
+
+        proc = Hung("", None)
+        with patch.object(srv, "_spawn", return_value=proc), patch.object(srv.os, "killpg", side_effect=lambda *a: setattr(proc, "killed", True)) as kill:
+            status, result = self._run()
+        kill.assert_called_once()
+        self.assertEqual(kill.call_args.args[0], 4242)
+        self.assertEqual((status, result["status"], result["exit_code"], result["timed_out"], result["output_tail"]), ("ok", "command_failed", 124, True, "partial"))
+
+    def test_lint_runs_with_json_output_and_returns_the_file_and_line_of_each_problem(self):
+        report = [{"filePath": os.path.join(self.app, "frontend/src/a.js"), "messages": [
+            {"ruleId": "no-unused-vars", "severity": 2, "message": "'x' is defined but never used.", "line": 7, "column": 5}]}]
+        self.output, self.rc = "yarn run v1.22\n$ eslint . --format json\n" + json.dumps(report) + "\nerror Command failed with exit code 1.\n", 1
+        status, result = self._run("yarn_lint")
+        self.assertEqual(self.spawned[-1][0], ["yarn", "lint", "--format", "json"])
+        self.assertEqual((status, result["status"]), ("ok", "command_failed"))
+        self.assertEqual(len(result["problems"]), 1)
+        self.assertEqual(
+            result["problems"][0],
+            {"file": "frontend/src/a.js", "line": 7, "column": 5, "message": "'x' is defined but never used.", "rule": "no-unused-vars"},
+        )
+
+    def test_lint_output_tail_is_one_plain_line_per_problem_not_the_json_report(self):
+        report = [{"filePath": os.path.join(self.app, "src/views/HomePage.vue"), "messages": [
+            {"ruleId": "vue/no-unused-vars", "severity": 2, "message": "'x' is defined but never used.", "line": 12, "column": 3}]}]
+        self.output, self.rc = "yarn run v1.22\n" + json.dumps(report) + "\nerror Command failed with exit code 1.\n", 1
+        result = self._run("yarn_lint")[1]
+        self.assertEqual(result["output_tail"], "src/views/HomePage.vue:12 vue/no-unused-vars 'x' is defined but never used.")
+        self.output, self.rc = "[]\n", 0
+        self.assertEqual(self._run("yarn_lint")[1]["output_tail"], "No lint problems.")
+        self.output = "[eslint crashed\n"
+        self.assertEqual(self._run("yarn_lint")[1]["output_tail"], "[eslint crashed")
+
+    def test_lint_problems_are_capped_at_50_and_are_none_when_the_output_is_not_json(self):
+        report = [{"filePath": os.path.join(self.app, "frontend/b.js"), "messages": [{"ruleId": "r", "message": "m", "line": n, "column": 1} for n in range(80)]}]
+        self.output, self.rc = json.dumps(report), 1
+        self.assertEqual(len(self._run("yarn_lint")[1]["problems"]), 50)
+        self.output = "[eslint crashed\n"
+        self.assertIsNone(self._run("yarn_lint")[1]["problems"])
+
+    def test_a_build_that_runs_too_long_is_killed_and_the_agent_is_told(self):
+        class Hung(FakeProc):
+            def communicate(self, timeout=None):
+                if not getattr(self, "killed", False):
+                    raise subprocess.TimeoutExpired("yarn", timeout)
+                return "partial\n", None
+
+        proc = Hung("", None)
+        with patch.object(srv, "_spawn", return_value=proc), patch.object(srv.os, "killpg", side_effect=lambda *a: setattr(proc, "killed", True)) as kill:
+            _status, result = self._run("yarn_build")
+        kill.assert_called_once()
+        self.assertEqual((result["timed_out"], result["exit_code"], result["message"]), (True, 124, "yarn_build stopped after 1800 seconds"))
+        with patch.object(srv, "_spawn", return_value=Hung("", None)), patch.object(srv.os, "killpg"):
+            _status, result = self._run("yarn_lint")
+        self.assertEqual(result["message"], "yarn_lint stopped after 300 seconds")
+        self.assertIsNone(result["problems"])
+
+    def _finalize_and_read_pr_body(self):
+        sent = []
+
+        def fake_github(method, url, token, ok=(200,), json_body=None):
+            sent.append((method, url, json_body))
+            if method == "POST" and url.endswith("/pulls"):
+                return {"html_url": "https://github.com/o/r/pull/9", "number": 9}
+            return {}
+
+        with patch.object(srv, "_tests_for_tree", return_value=(True, "", "", [])), patch.object(
+            srv, "_repo_for_local_clone", return_value="o/r"
+        ), patch.object(srv, "_github_request", side_effect=fake_github):
+            _status, result = self.session.execute(self._command(
+                9, "finalize", "open_pull_request", args={"summary": "Did it."}, work_item_description="Fix it.",
+            ))
+        self.assertEqual(result["pr_url"], "https://github.com/o/r/pull/9")
+        return next(body for method, url, body in sent if method == "POST" and url.endswith("/pulls"))["body"]
+
+    def _edit(self, seq, new):
+        self.session.execute(self._command(seq, "tool", "edit_file", args={"path": "processa/a.py", "old_string": "two", "new_string": new}))
+
+    def test_a_passed_build_is_reported_in_the_pull_request_body(self):
+        self.new_lock = None
+        self._edit(1, "2")
+        self._run("yarn_build")
+        self.assertEqual(self.spawned[-1][0], ["yarn", "build"])
+        body = self._finalize_and_read_pr_body()
+        self.assertIn("Build: passed", body)
+        self.assertLess(body.index("## Testing"), body.index("Build: passed"))
+
+    def test_a_failed_build_is_reported_as_failed(self):
+        self.new_lock, self.rc = None, 1
+        self._edit(1, "2")
+        self._run("yarn_build")
+        self.assertIn("Build: failed", self._finalize_and_read_pr_body())
+
+    def test_an_edit_after_the_build_means_the_build_was_not_run_on_this_tree(self):
+        self.new_lock = None
+        self._edit(1, "2")
+        self._run("yarn_build")
+        self.session.execute(self._command(2, "tool", "write_file", args={"path": "processa/c.py", "content": "c\n"}))
+        body = self._finalize_and_read_pr_body()
+        self.assertIn("Build: not run on this tree", body)
+        self.assertNotIn("Build: passed", body)
 
 
 class TestTheLoop(SessionCase):
@@ -1100,6 +1303,8 @@ class TestSpecs(TestingAgentCase):
         self.assertLess(script.index("border:3px solid"), script.index("page.screenshot("))
         self.assertIn("selector + ' >> visible=true'", script)
         self.assertGreater(script.index("element_missing"), script.index("page.screenshot("))
+        # a missing element gets no number either
+        self.assertIn("if (box || (callout && !selector))", script)
 
     def test_browser_snapshot_reports_an_element_that_is_not_on_the_page(self):
         self.node_answer = {"snapshot": "- heading 'Home'", "screenshot_base64": "abc", "page_errors": [], "element_missing": "text=Nope"}
@@ -1382,7 +1587,7 @@ class TestSpecs(TestingAgentCase):
     def test_the_helper_is_valid_javascript_that_loads_without_playwright_and_exports_the_documented_functions(self):
         run = self._node("const h = require('./frappe-helpers'); console.log(Object.keys(h).sort().join(','))")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.strip(), "assertStep,field,fillField,fillLink,loginAs,openForm,openList,saveForm,waitForDialog,waitForFrappeIdle,waitForPaint")
+        self.assertEqual(run.stdout.strip(), "assertStep,diff,field,fillField,fillLink,loginAs,openForm,openList,saveForm,waitForDialog,waitForFrappeIdle,waitForPaint")
 
     def test_login_posts_to_the_api_with_the_password_from_the_environment_and_a_refusal_never_shows_it(self):
         run = self._node(self.STUB_PAGE + "(async () => { await h.loginAs(page, 'a@b.test'); console.log(JSON.stringify(calls)); })();")

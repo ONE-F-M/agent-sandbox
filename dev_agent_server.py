@@ -49,6 +49,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -1180,7 +1181,25 @@ async function assertStep(page, id, text) {
   await page.evaluate(() => { const b = document.getElementById('sandbox-assert-caption'); if (b) b.remove(); }).catch(() => {});
 }
 
-module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep };
+// The pull request's diff against its base, from git in the app's checkout: { files, added, removed } (changed file names, added
+// lines and removed lines, without the + or -). For a criterion about the code itself (a docstring, a rename, a line in patches.txt)
+// that no page shows. A path limits it to one file or folder. It reads only the two commits, never the working tree.
+function diff(path) {
+  const { execFileSync } = require('child_process');
+  const dir = process.env.SPEC_APP_DIR, base = process.env.SPEC_BASE_SHA, head = process.env.SPEC_HEAD_SHA;
+  if (!dir || !base || !head) throw new Error('the diff is not available: call prepare_site and checkout_pr_head first');
+  const text = execFileSync('git', ['diff', '--unified=0', '--no-color', base + '...' + head, ...(path ? ['--', String(path)] : [])],
+    { cwd: dir, encoding: 'utf8', maxBuffer: 50 * 1024 * 1024 });
+  const files = [], added = [], removed = [];
+  for (const line of text.split('\\n')) {
+    if (line.startsWith('+++ b/')) files.push(line.slice(6));
+    else if (line.startsWith('+') && !line.startsWith('+++')) added.push(line.slice(1));
+    else if (line.startsWith('-') && !line.startsWith('---')) removed.push(line.slice(1));
+  }
+  return { files, added, removed };
+}
+
+module.exports = { loginAs, waitForFrappeIdle, waitForPaint, openForm, openList, field, fillField, fillLink, waitForDialog, saveForm, assertStep, diff };
 """
 
 
@@ -1264,7 +1283,8 @@ _SNAPSHOT_SCRIPT = """const { chromium } = require('@playwright/test');
         box = null;
       }
     }
-    if (box || callout) {
+    // A number with no box is drawn only when no element was asked for.
+    if (box || (callout && !selector)) {
       await page.evaluate(([b, n]) => {
         const mark = (css, text) => {
           const el = document.createElement('div');
@@ -1354,6 +1374,10 @@ def _spec_env(run_id, run_dir, code="head"):
         password = fh.read()
     env = {**os.environ, "SPEC_BASE_URL": f"http://127.0.0.1:{SERVE_PORT}", "SPEC_OUTPUT_DIR": os.path.join(run_dir, f"out-{code}"),
            "TEST_PASSWORD": password}
+    prepared = _load_prepared(run_id) or {}
+    if prepared.get("base_sha") and prepared.get("head_sha"):  # h.diff() reads the pull request's own two commits
+        env.update({"SPEC_APP_DIR": f"{BENCH_DIR}/apps/{prepared.get('target_app') or ''}", "SPEC_BASE_SHA": prepared["base_sha"],
+                    "SPEC_HEAD_SHA": prepared["head_sha"]})
     mobile = (_load_prepared(run_id) or {}).get("mobile")
     if mobile:  # the web build of the app is on its own port; specs open it with openApp() from mobile-helpers.js
         env.update({"SPEC_MOBILE_URL": mobile["url"], "SPEC_MOBILE_CONSENT_VERSION": mobile.get("consent_version") or ""})
@@ -1590,6 +1614,46 @@ def run_specs(target_app, args):
     if error:
         return _failed("run", error)
     return _spec_result(run_id, results, code="head")
+
+
+_TEST_FILE = re.compile(r"(^|/)(test_[^/]+\.py|[^/]+\.test\.(m?js|ts))$")
+
+
+def run_pr_tests(target_app, args):
+    """Run the tests that cover the pull request's changed files, on the site started on the PR head (the run folder's prepared site),
+    and say whether the PR itself adds or changes a test. Python tests only: a frontend or mobile change answers no_tests. The tests share
+    the head site's database, so a run that also runs specs calls this after run_specs."""
+    run_id = args.get("run_id")
+    error = _check_run_id(run_id) or _check_app(target_app)
+    if error:
+        return _failed("validate", error)
+    prepared = _load_prepared(run_id)
+    if not prepared or "head_sha" not in prepared or not _ping():
+        return _failed("not_prepared", _NOT_PREPARED)
+    app_dir = f"{BENCH_DIR}/apps/{target_app}"
+    diff = _exec(["git", "diff", "--name-only", prepared["base_sha"], prepared["head_sha"]], cwd=app_dir)
+    if diff.returncode != 0:
+        return _failed("diff", "git diff of base against the pull request head failed", detail=_tail(diff))
+    paths = [p for p in diff.stdout.splitlines() if p]
+    tests_changed = [p for p in paths if _TEST_FILE.search(p)]
+    base = {"status": "pr_tests_run", "run_id": run_id, "pr_head_sha": prepared["head_sha"], "tests_changed": tests_changed[:50]}
+    modules = [] if target_app in PYTHON_TEST_APPS or target_app == MOBILE_APP else _test_modules_for(app_dir, paths)[:_MAX_TEST_MODULES]
+    if not modules:
+        return {**base, "outcome": "no_tests", "modules": [], "failing": []}
+    out = err = ""
+    failed = False
+    for module in modules:
+        run = _run(
+            f"cd {shlex.quote(BENCH_DIR)} && bench --site {shlex.quote(SITE_NAME)} run-tests --app {shlex.quote(target_app)} "
+            f"--module {shlex.quote(module)} --skip-before-tests",
+            timeout=1800,
+        )
+        out, err = out + run.stdout[-4000:], err + run.stderr[-4000:]
+        failed = failed or run.returncode != 0
+    failing = _extract_failing_tests(out, err)
+    # bench run-tests exits 0 when a test raises an error, so a named failing test fails the run (as _run_tests decides).
+    return {**base, "outcome": "failed" if failed or failing else "passed", "modules": modules, "failing": failing,
+            "stdout_tail": out[-1500:], "stderr_tail": err[-1500:]}
 
 
 def run_specs_on_base(target_app, args):
@@ -2111,12 +2175,297 @@ def seed_context(target_app, args):
     return {"error": f"seed_context: {error}"} if error else context
 
 
+# --- Testing Agent: call a whitelisted server method, and read values, on the test site -------------------------------------------
+# A spec reaches server code only over HTTP. These two reach it directly: call one of the app's own whitelisted methods with
+# arguments, and read fields of records afterwards (for example after a controller action or a validation that refused).
+CALL_MAX_BYTES = 50_000  # the arguments of one call, as JSON
+CALL_ANSWER_BYTES = 20_000  # a result or the rows read; more than this is cut and says so
+CALL_TIMEOUT_SECONDS = 55  # a fast command answers within 60 seconds
+VALUE_MAX_ROWS = 50
+VALUE_MAX_FIELDS = 30
+_IDENTIFIER = re.compile(r"\A[A-Za-z_]\w{0,63}\Z")
+_FILTER_OPS = frozenset({"=", "!=", ">", "<", ">=", "<=", "like", "not like", "in", "not in", "is"})
+_VALUE_DENIED = frozenset({"__Auth", "OAuth Bearer Token", "OAuth Client", "Token Cache", "Social Login Key", "Connected App"})
+
+# Run in the bench's Python. Refuses before calling anything unless the method belongs to the app under test and is whitelisted,
+# so a spec cannot reach a helper that was never meant to be called from outside. A call that raises (a validation error, a
+# permission error) is an answer, not a failure: the type and message come back so a spec can assert on them.
+# Loads a process map and the records it references with Processa's own map_loader, as Administrator, inside the sandbox site.
+_LOAD_SCRIPT = """
+import json, os, frappe
+with open(os.environ["CALL_PAYLOAD_FILE"]) as fh:
+    payload = json.load(fh)
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    frappe.set_user("Administrator")
+    from processa.agents_sandbox.map_loader import load
+    out = json.loads(json.dumps(load(payload), default=str))
+except Exception as exc:
+    frappe.db.rollback()
+    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+_CALL_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    method = payload["method"]
+    if method.split(".")[0] != os.environ["CALL_APP"]:
+        out = {"refused": "%s is not a method of the app under test" % method}
+    else:
+        frappe.set_user(payload["user"])
+        try:
+            fn = frappe.get_attr(method)
+        except Exception:
+            fn = None
+        if fn is None:
+            out = {"refused": "%s was not found" % method}
+        else:
+            try:
+                frappe.is_whitelisted(fn)
+            except frappe.PermissionError:
+                out = {"refused": "%s is not whitelisted, so it is refused" % method}
+            else:
+                try:
+                    value = fn(**payload["kwargs"])
+                    frappe.db.commit()
+                    out = {"result": json.loads(json.dumps(value, default=str))}
+                except Exception as exc:
+                    frappe.db.rollback()
+                    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+
+# Read only: frappe.get_all as Administrator, so what a spec sees is what is stored, not what a role may list.
+_VALUE_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    frappe.set_user("Administrator")
+    rows = frappe.get_all(payload["doctype"], filters=payload["filters"], fields=payload["fields"],
+                          limit_page_length=payload["limit"], order_by="creation desc")
+    out = {"rows": json.loads(json.dumps(rows, default=str))}
+except Exception as exc:
+    out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+
+
+def _server_run(script, payload, target_app, via_file=False):
+    """Run one of the scripts above in the bench's Python. Returns (parsed answer, error). A payload too big for an environment
+    variable (via_file) goes in a temporary file whose path the script reads from CALL_PAYLOAD_FILE."""
+    env = {**os.environ, "SANDBOX_SITE": SITE_NAME, "CALL_APP": target_app}
+    if not via_file:
+        return _run_script(script, {**env, "CALL_PAYLOAD": json.dumps(payload)})
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(payload, fh)
+    try:
+        return _run_script(script, {**env, "CALL_PAYLOAD_FILE": fh.name})
+    finally:
+        os.remove(fh.name)
+
+
+def _run_script(script, env):
+    run = _exec([f"{BENCH_DIR}/env/bin/python", "-c", script], env=env, cwd=f"{BENCH_DIR}/sites", timeout=CALL_TIMEOUT_SECONDS)
+    if run.returncode == 124:
+        return None, f"it did not finish within {CALL_TIMEOUT_SECONDS} seconds"
+    line = next((l for l in (run.stdout or "").splitlines() if l.startswith("CALL_JSON=")), None)
+    if run.returncode != 0 or not line:
+        return None, f"the sandbox site could not run it: {_tail(run)}"
+    return json.loads(line[len("CALL_JSON="):]), None
+
+
+def _capped(answer, key):
+    """The answer, or a cut preview of answers[key] when its JSON is over CALL_ANSWER_BYTES."""
+    text = json.dumps(answer[key])
+    if len(text) <= CALL_ANSWER_BYTES:
+        return answer
+    return {**{k: v for k, v in answer.items() if k != key}, f"{key}_preview": text[:CALL_ANSWER_BYTES], "truncated": True}
+
+
+def call_method(target_app, args):
+    """Call one whitelisted method of the app under test with keyword arguments, as a role's test user (Administrator when no role).
+    A method outside the app, or not whitelisted, is refused. A call that raises answers {"raised": {"type", "message"}}."""
+    method, kwargs, role = args.get("method"), args.get("kwargs") or {}, args.get("role")
+    error = _check_app(target_app)
+    if not error and (not isinstance(method, str) or not _METHOD.match(method) or method.split(".")[0] != target_app):
+        error = f"method {method!r} must be a dotted path inside {target_app}."
+    if not error and (not isinstance(kwargs, dict) or not all(isinstance(k, str) and _IDENTIFIER.match(k) for k in kwargs)):
+        error = "kwargs must be an object whose keys are plain argument names."
+    if not error:
+        try:
+            if len(json.dumps(kwargs)) > CALL_MAX_BYTES:
+                error = f"the arguments are over {CALL_MAX_BYTES // 1000} KB."
+        except (TypeError, ValueError):
+            error = "kwargs must be plain JSON data."
+    if not error and role is not None and not isinstance(role, str):
+        error = "role must be a role name."
+    if error:
+        return {"error": error}
+    marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    user = "Administrator"
+    if role:
+        user = next((u["email"] for u in marker.get("users", []) if u.get("role") == role), None)
+        if not user:
+            return {"error": f"role {role!r} has no test user for this run."}
+    answer, error = _server_run(_CALL_SCRIPT, {"method": method, "kwargs": kwargs, "user": user}, target_app)
+    if error:
+        return {"error": f"call_method: {error}"}
+    if answer.get("refused"):
+        return {"error": answer["refused"]}
+    return _capped(answer, "result") if "result" in answer else answer
+
+
+LOAD_MAX_BYTES = 2_100_000
+
+
+def load_process_map(target_app, args):
+    """Load a process map (its XML and the export of what it references, fetched from the BA site by Processa) into the sandbox site,
+    with every agent pointed at the sandbox model. Answers what was created, skipped and refused."""
+    xml, config, title = args.get("xml"), args.get("config"), args.get("title")
+    error = _check_app(target_app)
+    if not error and (not isinstance(xml, str) or not xml.strip() or not isinstance(config, dict)):
+        error = "xml (text) and config (an object) are required."
+    if not error and title is not None and not isinstance(title, str):
+        error = "title must be text."
+    if not error:
+        try:
+            if len(xml) + len(json.dumps(config)) > LOAD_MAX_BYTES:
+                error = "the map and its records are too large to load."
+        except (TypeError, ValueError):
+            error = "config must be plain JSON data."
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    answer, error = _server_run(_LOAD_SCRIPT, {"xml": xml, "title": title, "config": config}, target_app, via_file=True)
+    if error:
+        return {"error": f"load_process_map: {error}"}
+    return _capped(answer, "created") if "created" in answer else answer
+
+
+def _value_problem(doctype, fields, filters, limit):
+    """Why a get_value request is refused, or None. Only plain names and plain values reach the query."""
+    if not isinstance(doctype, str) or not _DOCTYPE_NAME.match(doctype) or doctype in _VALUE_DENIED:
+        return "doctype must be a DocType name that may be read."
+    if not isinstance(fields, list) or not fields or len(fields) > VALUE_MAX_FIELDS or not all(isinstance(f, str) and _IDENTIFIER.match(f) for f in fields):
+        return f"fields must be a list of 1 to {VALUE_MAX_FIELDS} plain field names."
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= VALUE_MAX_ROWS:
+        return f"limit must be a whole number from 1 to {VALUE_MAX_ROWS}."
+    if not isinstance(filters, dict) or len(filters) > 20:
+        return "filters must be an object with at most 20 fields."
+    plain = (str, int, float, bool, type(None))
+    for key, value in filters.items():
+        if not isinstance(key, str) or not _IDENTIFIER.match(key):
+            return f"filter field {key!r} is not a plain field name."
+        if isinstance(value, list):
+            operator, operand = value if len(value) == 2 else (None, None)
+            ok = operator in _FILTER_OPS and (isinstance(operand, plain) or (isinstance(operand, list) and len(operand) <= 50 and all(isinstance(o, plain) for o in operand)))
+            if not ok:
+                return f"filter {key!r} must be a value or [operator, value] with an operator from {sorted(_FILTER_OPS)}."
+        elif not isinstance(value, plain):
+            return f"filter {key!r} must be a plain value or [operator, value]."
+    return None
+
+
+def get_value(target_app, args):
+    """Read fields of up to 50 records of a DocType on the test site, newest first. Read only. Answers {"rows": [...]}."""
+    doctype, fields, filters, limit = args.get("doctype"), args.get("fields"), args.get("filters") or {}, args.get("limit", 20)
+    error = _check_app(target_app) or _value_problem(doctype, fields, filters, limit)
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    answer, error = _server_run(_VALUE_SCRIPT, {"doctype": doctype, "fields": fields, "filters": filters, "limit": limit}, target_app)
+    if error:
+        return {"error": f"get_value: {error}"}
+    return _capped(answer, "rows") if "rows" in answer else answer
+
+
+# Only a patch the app lists in its own patches.txt is run, so a name that is not there is refused before anything is imported.
+_PATCH_SCRIPT = """
+import json, os, frappe
+payload = json.loads(os.environ["CALL_PAYLOAD"])
+frappe.init(site=os.environ["SANDBOX_SITE"], sites_path=".")
+frappe.connect()
+out = {}
+try:
+    listed = set()
+    with open(frappe.get_app_path(os.environ["CALL_APP"], "patches.txt")) as fh:
+        for line in fh:
+            line = line.split("#")[0].strip()
+            if line and not line.startswith(("[", "execute:")):
+                listed.add(line)
+    if payload["patch"] not in listed:
+        out = {"refused": "%s is not listed in %s's patches.txt" % (payload["patch"], os.environ["CALL_APP"])}
+    else:
+        frappe.set_user("Administrator")
+        from frappe.modules.patch_handler import run_single
+        try:
+            run_single(patchmodule=payload["patch"], force=True)
+            frappe.db.commit()
+            out = {"ran": payload["patch"]}
+        except Exception as exc:
+            frappe.db.rollback()
+            out = {"raised": {"type": type(exc).__name__, "message": str(exc)[:1000]}}
+finally:
+    frappe.destroy()
+print("CALL_JSON=" + json.dumps(out))
+"""
+_PATCHES_RUN = {}  # run id -> the patches already run on that run's site: a patch runs once per run
+
+
+def run_patch(target_app, args):
+    """Run one patch the app lists in patches.txt on the test site, once per run. An unlisted name is refused. A patch that raises
+    answers {"raised": {"type", "message"}}; read what it changed afterwards with get_value or a spec."""
+    patch = args.get("patch")
+    error = _check_app(target_app)
+    if not error and (not isinstance(patch, str) or not _METHOD.match(patch) or patch.split(".")[0] != target_app):
+        error = f"patch {patch!r} must be a dotted module path inside {target_app}."
+    if error:
+        return {"error": error}
+    _marker, not_ready = _seed_ready(args)
+    if not_ready:
+        return not_ready
+    done = _PATCHES_RUN.setdefault(args["run_id"], set())
+    if patch in done:
+        return {"error": f"{patch} already ran in this run; a patch runs once."}
+    answer, error = _server_run(_PATCH_SCRIPT, {"patch": patch}, target_app)
+    if error:
+        return {"error": f"run_patch: {error}"}
+    if answer.get("refused"):
+        return {"error": answer["refused"]}
+    done.add(patch)  # a patch that raised ran too: running it again on a half-changed site would hide what it did
+    return answer
+
+
 SPEC_TOOLS = {"write_spec": write_spec, "browser_snapshot": browser_snapshot, "trigger_job": trigger_job,
-              "seed_docs": seed_docs, "seed_context": seed_context}
+              "seed_docs": seed_docs, "seed_context": seed_context, "call_method": call_method, "get_value": get_value,
+              "load_process_map": load_process_map, "run_patch": run_patch}
 
 
 _TEST_FAILURE_LINE = re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE)
 _NODE_FAILURE_LINE = re.compile(r"^\s*not ok \d+ - (.+)$", re.MULTILINE)
+# vitest: " FAIL  tests/unit/example.spec.js > HomePage.vue > renders home vue"
+_VITEST_FAILURE_LINE = re.compile(r"^\s*FAIL\s+(\S.*?)\s*$", re.MULTILINE)
 
 
 def _extract_failing_tests(*texts, limit=50):
@@ -2130,7 +2479,11 @@ def _extract_failing_tests(*texts, limit=50):
     names = []
     seen = set()
     for text in texts:
-        for match in (*_TEST_FAILURE_LINE.finditer(text or ""), *_NODE_FAILURE_LINE.finditer(text or "")):
+        for match in (
+            *_TEST_FAILURE_LINE.finditer(text or ""),
+            *_NODE_FAILURE_LINE.finditer(text or ""),
+            *_VITEST_FAILURE_LINE.finditer(text or ""),
+        ):
             name = match.group(1).strip()
             if name and name not in seen:
                 seen.add(name)
@@ -2176,22 +2529,14 @@ def _run_tests(target_app, base_branch=None):
         run = _run(f"cd {shlex.quote(app_dir)} && python3 -m unittest discover -s . -p 'test_*.py'", timeout=900)
         return run.returncode == 0, run.stdout[-4000:], run.stderr[-4000:], _extract_failing_tests(run.stdout, run.stderr)
 
-    # --skip-before-tests: erpnext's before_tests hook creates a default
-    # Company on any fresh site, which cascades into Warehouse creation and
-    # a genuine, pre-existing one_fm bug (before_insert_warehouse assumes a
-    # Custom Field — one_fm_project — that only exists as live, un-exported
-    # data, not a fixture) — crashing every test run on a fresh site
-    # regardless of what the actual change touches. Confirmed live: a real
-    # dispatch whose only change was adding a docstring to processa/utils.py
-    # still failed here. This is a workaround for that unrelated fixture
-    # gap, not a fix for it — one_fm's own bug is untouched and would still
-    # break a real Company/Warehouse creation anywhere else it happens.
+    # setup runs once in entrypoint.sh
     app_dir = f"{BENCH_DIR}/apps/{target_app}"
     changed = _changed_paths(target_app, base_branch)
     modules = _test_modules_for(app_dir, changed)
     node_tests = _node_tests_for(app_dir, changed)
     if not modules and not node_tests:
         return True, "No test file matches the changed files, so no tests ran.", "", []
+    header = "Test modules run: " + ", ".join([*modules[:_MAX_TEST_MODULES], *node_tests[:_MAX_TEST_MODULES]]) + "\n"
     passed, out, err = True, "", ""
     for module in modules[:_MAX_TEST_MODULES]:
         result = _run(
@@ -2209,10 +2554,120 @@ def _run_tests(target_app, base_branch=None):
         passed = passed and result.returncode == 0
         out += result.stdout[-4000:]
         err += result.stderr[-4000:]
-    stdout, stderr = out[-4000:], err[-4000:]
+    stdout, stderr = header + out[-max(4000 - len(header), 1000):], err[-4000:]
     failing = _extract_failing_tests(out, err)
     # bench run-tests exits 0 when a test raises an error, so a named failing test fails the run.
     return passed and not failing, stdout, stderr, failing
+
+
+CHECK = object()  # stands for the lockfile-check flag, which differs between Yarn 1 and Yarn 3
+# The only commands the agent may run in the sandbox: name -> arguments after the yarn executable.
+# ESLint 9 has no unix formatter, so lint asks for JSON and run_command parses it.
+_COMMANDS = {
+    "yarn_install": ("install",), "yarn_install_check": ("install", CHECK),
+    "yarn_build": ("build",), "yarn_lint": ("lint", "--format", "json"),
+}
+_COMMAND_TIMEOUT_SECONDS = 900
+_COMMAND_TIMEOUTS = {"yarn_build": 1800, "yarn_lint": 300}  # name -> seconds, where it differs from the default
+_MAX_LINT_PROBLEMS = 50
+
+
+def _lint_problems(output, folder, app_dir):
+    """The problems in ESLint's JSON report found in a command's output: [{file (relative to app_dir), line, column, message, rule}],
+    at most _MAX_LINT_PROBLEMS. None when the output holds no readable JSON report. yarn prints its own lines around the report."""
+    decoder = json.JSONDecoder()
+    text = output or ""
+    report = None
+    start = text.find("[")
+    while start != -1 and report is None:
+        if start == 0 or text[start - 1] == "\n":
+            try:
+                value, _end = decoder.raw_decode(text, start)
+            except ValueError:
+                value = None
+            if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+                report = value
+        start = text.find("[", start + 1)
+    if report is None:
+        return None
+    problems = []
+    for entry in report:
+        file_path = entry.get("filePath")
+        messages = entry.get("messages")
+        if not isinstance(file_path, str) or not isinstance(messages, list):
+            continue
+        relative = os.path.relpath(os.path.join(folder, file_path), app_dir)
+        for message in messages:
+            if len(problems) >= _MAX_LINT_PROBLEMS:
+                return problems
+            if isinstance(message, dict):
+                problems.append({
+                    "file": relative, "line": message.get("line"), "column": message.get("column"),
+                    "message": message.get("message"), "rule": message.get("ruleId"),
+                })
+    return problems
+_COMMAND_TAIL_LINES = 60
+_COMMAND_TAIL_CHARS = 4000
+
+
+def run_command(target_app, args):
+    """Run one allowed command (yarn install, the same with the lockfile check, build or lint) in a folder of the app. Returns exit_code,
+    timed_out, output_tail and, when the run rewrote the folder's yarn.lock, changed (its repo-relative path, for the caller to commit).
+    A timed-out command is killed and gets a message; lint also gets problems; a build's pass/fail is kept for the pull request."""
+    timeout = _COMMAND_TIMEOUTS.get(args.get("command"), _COMMAND_TIMEOUT_SECONDS)
+    import signal
+    name = args.get("command")
+    if not isinstance(name, str) or name not in _COMMANDS:
+        return {"error": f"command {name!r} is not allowed. Allowed commands: {', '.join(sorted(_COMMANDS))}."}
+    app_dir = f"{BENCH_DIR}/apps/{target_app}"
+    try:
+        folder = _safe_path(app_dir, args.get("path") or "")
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not os.path.isfile(os.path.join(folder, "package.json")):
+        return {"error": f"no package.json in {args.get('path') or '.'!r}; give the folder that holds it."}
+    if os.path.isfile(os.path.join(folder, ".yarnrc.yml")):  # Yarn 3
+        executable, check = ["corepack", "yarn@3.8.7"], "--immutable"
+    else:
+        executable, check = ["yarn"], "--frozen-lockfile"
+    argv = executable + [check if arg is CHECK else arg for arg in _COMMANDS[name]]
+    env = {**os.environ, "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"}
+    timed_out = False
+    try:
+        proc = _spawn(argv, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                      text=True, errors="replace", start_new_session=True, env=env)
+    except OSError as exc:
+        return {"error": f"could not start {' '.join(argv)}: {type(exc).__name__}: {exc}"}
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out, exit_code = True, 124
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            output, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            output = ""
+    tail = "\n".join((output or "").splitlines()[-_COMMAND_TAIL_LINES:])[-_COMMAND_TAIL_CHARS:]
+    result = {"command": name, "exit_code": exit_code, "timed_out": timed_out, "output_tail": tail}
+    if timed_out:
+        result["message"] = f"{name} stopped after {timeout} seconds"
+    if name == "yarn_lint":
+        result["problems"] = _lint_problems(output, folder, app_dir)
+        if result["problems"] is not None:
+            # The raw tail is the end of a JSON report; the agent reads one line per problem instead.
+            result["output_tail"] = "\n".join(
+                f"{p['file']}:{p['line']} {p['rule']} {p['message']}" for p in result["problems"]
+            ) or "No lint problems."
+    if name == "yarn_build":
+        if len(_command_results) >= _TEST_RESULTS_KEPT:
+            _command_results.pop(next(iter(_command_results)))
+        _command_results[(target_app, _tree_fingerprint(target_app), name)] = exit_code == 0
+    lockfile = os.path.relpath(os.path.join(folder, "yarn.lock"), app_dir)
+    if lockfile in _pending_paths(target_app):
+        result["changed"] = lockfile
+    return result
 
 
 _MAX_TEST_MODULES = 10
@@ -2269,6 +2724,12 @@ def _node_tests_for(app_dir, paths):
 
 _test_results = {}
 _TEST_RESULTS_KEPT = 20
+# (target_app, tree fingerprint, command name) -> whether the command passed; only yarn_build is kept, in memory.
+_command_results = {}
+# (target_app, tree fingerprint) pairs whose pull request was already sent back once to fill the repo's template.
+_template_asked = set()
+# processa lets the next open_pull_request through when the last one failed with this text.
+PR_TEMPLATE_REFUSAL = "PR template not filled"
 
 
 def _head_commit(target_app):
@@ -2394,6 +2855,70 @@ def app_dir_name(target_app):
     return name
 
 
+_MD_HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t#]*$")
+_PR_TEMPLATE_PATHS = ("pull_request_template.md", ".github/pull_request_template.md", "docs/pull_request_template.md")
+
+
+def _md_sections(text):
+    """[(heading line, body text)] for every "#" heading in text, in order. Text before the first heading is dropped."""
+    sections = []
+    for line in (text or "").splitlines():
+        if _MD_HEADING.match(line.strip()):
+            sections.append([line.strip(), []])
+        elif sections:
+            sections[-1][1].append(line)
+    return [(heading, "\n".join(lines).strip()) for heading, lines in sections]
+
+
+def _heading_key(heading_line):
+    match = _MD_HEADING.match(heading_line)
+    return (match.group(1) if match else heading_line).strip().rstrip(":").strip().lower()
+
+
+def _pr_template(app_dir):
+    """(repo-relative path, text) of the target repo's pull_request_template.md (root, then .github/, then docs/), or ("", "")."""
+    for rel_path in _PR_TEMPLATE_PATHS:
+        try:
+            with open(os.path.join(app_dir, rel_path), "r", encoding="utf-8") as fh:
+                return rel_path, fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+    return "", ""
+
+
+def _unfilled_template_path(app_dir, summary):
+    """The template's path when the repo has one with headings and the summary uses none of them, else ""."""
+    rel_path, template = _pr_template(app_dir)
+    template_keys = {_heading_key(heading) for heading, _ in _md_sections(template)}
+    summary_keys = {_heading_key(heading) for heading, _ in _md_sections(summary)}
+    return rel_path if template_keys and not template_keys & summary_keys else ""
+
+
+def _pr_body(app_dir, summary, file_list, testing_section):
+    """The pull request body. With a pull_request_template.md in the target repo (root, then .github/, then docs/) the
+    body keeps the template's headings in order, filled from the summary; without one it is the summary. Either way
+    it ends with the files changed and the testing section."""
+    summary = (summary or "").strip() or "(the agent finished without a summary)"
+    template_sections = _md_sections(_pr_template(app_dir)[1])
+    tail = f"## Files changed\n\n{file_list}\n\n## Testing\n\n{testing_section}"
+    if not template_sections:
+        return f"{summary}\n\n{tail}"
+
+    summary_sections = {}
+    for heading, text in _md_sections(summary):
+        summary_sections.setdefault(_heading_key(heading), text)
+    template_keys = {_heading_key(heading) for heading, _ in template_sections}
+    if not (set(summary_sections) & template_keys):
+        # No section of the summary lines up with the template: the whole summary goes under one heading.
+        target = next((h for h, _ in template_sections if "describe" in h.lower()), template_sections[0][0])
+        summary_sections = {_heading_key(target): summary}
+    parts = []
+    for heading, template_text in template_sections:
+        text = summary_sections.get(_heading_key(heading), template_text)
+        parts.append(f"{heading}\n\n{text}".rstrip())
+    return "\n\n".join(parts) + f"\n\n{tail}"
+
+
 _PR_TYPES = ("feat", "fix", "chore", "docs", "refactor", "test", "style", "perf", "build", "ci", "revert")
 _PR_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _PR_TYPE_PREFIX = re.compile(r"^(" + "|".join(_PR_TYPES) + r")\s*(?:\([^)]*\))?\s*!?\s*:\s*", re.IGNORECASE)
@@ -2482,6 +3007,7 @@ def _squash_and_push(target_app, head_branch, base_branch, files, title, github_
 def _open_pr(
     target_app, git_branch, work_item_description, files, github_token, correlation_id, agent_report,
     tests_passed=True, stderr_tail="", work_item_id=None, agent_name="Dev Agent", title=None, pr_type=None,
+    failing_tests=None, stdout="", build=None,
 ):
     """Create a branch off git_branch, commit every changed file via the
     Contents API, and open a PR. Returns (pr_url, None) on success or
@@ -2506,29 +3032,24 @@ def _open_pr(
     work_item_id = (work_item_id or "").strip()
     title = _pr_title(title, pr_type, work_item_id, work_item_description)
     file_list = "\n".join(f"- `{path}`" + (" (deleted)" if files[path] is None else "") for path in sorted(files))
-    if tests_passed:
-        testing_section = (
-            "The target app's real test suite passed in an isolated, disposable "
-            "sandbox before this PR was opened. Review as you would any other PR."
-        )
+    modules_line = next((line.strip() for line in (stdout or "").splitlines() if line.startswith("Test modules run:")), "")
+    if tests_passed and "no tests ran" in (stdout or ""):
+        testing_section = "No tests ran: no test file matches the changed files, so this change is not covered by a test run."
+    elif tests_passed:
+        testing_section = "Tests passed." + (f"\n\n{modules_line}" if modules_line else "")
     else:
+        failing_lines = "\n".join(f"- {name}" for name in (failing_tests or [])) or "- (no failing test name could be read from the output)"
         testing_section = (
-            "**⚠️ The target app's real test suite FAILED in the sandbox "
-            "for this change.** It's opened anyway so the diff isn't lost to a "
-            "failure that may be unrelated to it (a fresh-site fixture gap, for "
-            "example) — but treat this as unverified, not as a normal passing PR. "
-            "Confirm the failure's actual cause before merging.\n\n"
+            "Tests failed:\n\n"
+            f"{failing_lines}\n\n"
+            + (f"{modules_line}\n\n" if modules_line else "")
+            + "The pull request is opened anyway so the diff is not lost; treat it as unverified until the cause is confirmed.\n\n"
             f"```\n{(stderr_tail or '(no output captured)')[-3000:]}\n```"
         )
+    build_line = "Build: not run on this tree" if build is None else "Build: passed" if build else "Build: failed"
+    testing_section += f"\n\n{build_line}"
     work_item_line = f"Work Item: **{work_item_id}**\n\n" if work_item_id else ""
-    body = (
-        f"Opened automatically by the agent sandbox ({correlation_id}).\n\n"
-        f"{work_item_line}"
-        f"## Work order\n\n{work_item_description}\n\n"
-        f"## What changed\n\n{agent_report.strip() or '(the agent finished without a summary)'}\n\n"
-        f"## Files changed\n\n{file_list}\n\n"
-        f"## Testing\n\n{testing_section}"
-    )
+    body = work_item_line + _pr_body(f"{BENCH_DIR}/apps/{target_app}", agent_report, file_list, testing_section)
 
     # With the working tree on the head branch, the branch is squashed to one commit named like the title and
     # pushed. Otherwise only what is still uncommitted here (the bundled coding loop) goes up through the Contents API.
@@ -2891,13 +3412,26 @@ def _tool_open_pull_request(target_app, args, run_ctx):
     files = _collect_changed_files(target_app, run_ctx["git_branch"])
     if not files:
         return {"error": f"The working branch has no changes against {run_ctx['git_branch']}. Make an edit first, then open the pull request."}
-    passed, _stdout, stderr, failing_tests = _tests_for_tree(target_app, run_ctx["git_branch"])
+    template_path = _unfilled_template_path(f"{BENCH_DIR}/apps/{target_app}", summary)
+    asked = (target_app, _tree_fingerprint(target_app)) if template_path else None
+    if asked and asked not in _template_asked:
+        _template_asked.add(asked)
+        return {"error": (
+            f"{PR_TEMPLATE_REFUSAL}: this repository has {template_path}. Read it with read_file, then call "
+            "open_pull_request again with the summary written under its exact headings, in its order. Fill every "
+            "section from the work order and your change, tick the checkboxes that apply, and write Not applicable "
+            "where a section does not fit. Leave out Files changed and Testing: they are added for you."
+        )}
+    # Looked up before the tests run, so the tree is the one the build ran on.
+    build = _command_results.get((target_app, _tree_fingerprint(target_app), "yarn_build"))
+    passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, run_ctx["git_branch"])
     pr_url, pr_error = _open_pr(
         target_app, run_ctx["git_branch"], run_ctx["work_item_description"], files,
         run_ctx["github_token"], run_ctx["correlation_id"], summary,
         tests_passed=passed, stderr_tail=stderr, work_item_id=run_ctx.get("work_item_id"),
         agent_name=run_ctx.get("agent_name") or "Dev Agent",
         title=args.get("title"), pr_type=args.get("type"),
+        failing_tests=failing_tests, stdout=stdout, build=build,
     )
     if pr_url:
         return {"pr_url": pr_url, "tests_passed": passed, "failing_tests": failing_tests}
@@ -3079,6 +3613,8 @@ def run_single_action_job(payload):
             body["pr_error"] = result["error"]
         if result.get("failing_tests"):
             body["failing_tests"] = result["failing_tests"]
+        if "tests_passed" in result:
+            body["tests_passed"] = result["tests_passed"]
     else:
         # _validate_payload already restricts action to _SLOW_ACTIONS for
         # /run — reaching this means that set and this branch drifted apart.

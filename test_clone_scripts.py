@@ -28,5 +28,21 @@ class TestCloneScripts(unittest.TestCase):
         self.assertRegex(PINS.read_text(), r"\[agent_sandbox\]=\"[0-9a-f]{40}\"")
 
 
+ENTRYPOINT = Path(__file__).with_name("entrypoint.sh")
+
+
+class TestEntrypointTestSetup(unittest.TestCase):
+    def test_before_tests_runs_once_after_allow_tests_and_the_todo_customization_is_removed(self):
+        text = ENTRYPOINT.read_text()
+        allow = text.index("set-config allow_tests true")
+        before = text.index("execute erpnext.setup.utils.before_tests")
+        delete = text.index("ToDo-allocated_to-reqd")
+        self.assertLess(allow, before)
+        self.assertLess(before, delete)
+        for line in text.splitlines():
+            if "erpnext.setup.utils.before_tests" in line or "ToDo-allocated_to-reqd" in line:
+                self.assertNotIn("|| true", line)
+
+
 if __name__ == "__main__":
     unittest.main()

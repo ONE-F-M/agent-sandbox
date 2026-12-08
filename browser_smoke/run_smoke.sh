@@ -24,6 +24,17 @@ for _ in $(seq 1 60); do
 done
 curl -sf "http://127.0.0.1:$PORT/api/method/ping" > /dev/null || { echo "[SMOKE] bench serve not ready"; exit 1; }
 
+# WI-000330: is the Process Designer served? Said here whatever the answer, so a bake log always shows it. Not a failure when it is not
+# built (processa's frontend is built per run, for a processa change): process-map UI criteria on another app cannot be tested then.
+DESIGNER=$(bash /opt/playwright-smoke/designer_status.sh "$BENCH" /home/frappe/designer_status.json)
+if [ "$DESIGNER" = "built" ]; then
+    export DESIGNER_BUILT=1
+    echo "[SMOKE] Process Designer: built, opening a map"
+else
+    echo "[SMOKE] NOTE: the Process Designer is NOT built in this image ($DESIGNER): /processa answers 404 until checkout_pr_head builds"
+    echo "[SMOKE]       the frontend for a pull request that changes processa, so process-map UI criteria cannot be tested on other apps."
+fi
+
 cd /opt/playwright-smoke
 SMOKE_BASE_URL="http://127.0.0.1:$PORT" npx playwright test --config playwright.config.js
 
