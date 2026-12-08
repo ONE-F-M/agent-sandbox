@@ -2948,7 +2948,7 @@ def _pr_subject(line, work_item_id):
 
 
 def _pr_title(title, pr_type, work_item_id, description):
-    """The pull request title, and the commit message, as 'type(WI-x): subject' on one line of at most 100 characters.
+    """The pull request title, and the commit message, as 'type: subject' on one line of at most 100 characters.
     The subject is the first line of the title, or of the description when the title gives none. The type comes from
     the title's own prefix, else pr_type when it is feat or fix, else feat."""
     work_item_id = str(work_item_id or "").strip()
@@ -2958,7 +2958,7 @@ def _pr_title(title, pr_type, work_item_id, description):
     subject = subject or "update"
     requested = str(pr_type or "").strip().lower()
     kind = title_type or (requested if requested in ("feat", "fix") else "feat")
-    prefix = f"{kind}({work_item_id}): " if work_item_id else f"{kind}: "
+    prefix = f"{kind}: "
     return (prefix + subject)[:_PR_TITLE_MAX].rstrip(_PR_EDGE + ".") if len(prefix + subject) > _PR_TITLE_MAX else prefix + subject
 
 

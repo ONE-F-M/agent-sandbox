@@ -267,7 +267,7 @@ class TestSlowCommands(SessionCase):
             ))
         self.assertEqual(result["pr_url"], "https://github.com/o/r/pull/9")
         pr = next(body for method, url, body in sent if method == "POST" and url.endswith("/pulls"))
-        self.assertEqual(pr["title"], "fix(WI-1): Stop the crash")
+        self.assertEqual(pr["title"], "fix: Stop the crash")
         self.assertEqual(git(self.origin, "rev-list", "--count", "staging..WI-1"), "1")
         self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "WI-1"), pr["title"])
         self.assertEqual(self._pushed("processa/a.py"), "one 2")
