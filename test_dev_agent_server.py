@@ -2215,3 +2215,35 @@ class TestPrBodyFollowsTheTemplate(unittest.TestCase):
             self.assertNotIn("EXACT values", body)
             self.assertNotIn("## Work order", body)
             self.assertNotIn("Opened automatically", body)
+
+
+class TestOpenPullRequestStatusFollowsTheTests(unittest.TestCase):
+    def _callback_body(self, result):
+        payload = {
+            "correlation_id": "corr-1", "action": "open_pull_request", "target_app": "processa",
+            "git_branch": "staging", "work_item_description": "Fix it.", "work_item_id": "WI-1",
+            "github_token": "t", "args": {}, "callback_url": "https://processa.example.com/cb",
+        }
+        with patch.object(srv, "_head_branch_for", return_value="WI-1"), patch.object(
+            srv, "_checkout_or_create_head_branch", return_value=(True, "")
+        ), patch.object(srv, "_changed_paths", return_value=[]), patch.object(
+            srv, "_needs_migrate", return_value=False
+        ), patch.object(srv, "_set_status"), patch.object(
+            srv, "_tool_open_pull_request", return_value=result
+        ), patch.object(srv, "_post_callback") as post:
+            srv.run_single_action_job(payload)
+        return post.call_args.args[1]
+
+    def test_a_pr_with_failing_tests_reports_tests_failed_and_keeps_the_pr(self):
+        body = self._callback_body({"pr_url": "https://github.com/ONE-F-M/processa/pull/9", "tests_passed": False})
+        self.assertEqual(body["status"], "tests_failed")
+        self.assertEqual(body["pr_url"], "https://github.com/ONE-F-M/processa/pull/9")
+        self.assertFalse(body["tests_passed"])
+
+    def test_a_pr_with_passing_tests_reports_tests_passed(self):
+        body = self._callback_body({"pr_url": "https://github.com/ONE-F-M/processa/pull/9", "tests_passed": True})
+        self.assertEqual(body["status"], "tests_passed")
+
+    def test_no_pr_reports_tests_failed(self):
+        body = self._callback_body({"error": "push refused", "tests_passed": True})
+        self.assertEqual(body["status"], "tests_failed")
