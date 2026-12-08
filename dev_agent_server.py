@@ -3394,7 +3394,7 @@ def run_single_action_job(payload):
         _set_status(correlation_id, state="opening_pr")
         with timings.span("pr"):
             result = _tool_open_pull_request(target_app, args, run_ctx)
-        status = "tests_passed" if result.get("pr_url") else "tests_failed"
+        status = "tests_passed" if result.get("pr_url") and result.get("tests_passed") else "tests_failed"
         body = {"correlation_id": correlation_id, "status": status}
         if result.get("pr_url"):
             body["pr_url"] = result["pr_url"]
