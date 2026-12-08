@@ -1295,6 +1295,12 @@ class TestPrTitle(unittest.TestCase):
         self.assertEqual(result.count("WI-004230"), 0)
         self.assertFalse([c for c in result if unicodedata.category(c) == "So" or c == "\ufe0f"])
 
+    def test_a_300_character_title_is_cut_to_at_most_100_characters(self):
+        title = "Add the export of every report row to a spreadsheet " * 6
+        self.assertEqual(len(title), 300)
+        result = srv._pr_title(title, "feat", "WI-1", "")
+        self.assertLessEqual(len(result), 100)
+
     def test_the_type_is_fix_only_when_asked_for_fix_otherwise_feat(self):
         self.assertTrue(srv._pr_title("Thing", "fix", "WI-1", "").startswith("fix: "))
         self.assertTrue(srv._pr_title("Thing", "feat", "WI-1", "").startswith("feat: "))
