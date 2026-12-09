@@ -183,6 +183,9 @@ class Session:
             with Heartbeat(self.client):
                 status, result = self.execute(command)
             self.client.call("post_result", {"seq": command["seq"], "status": status, "result": result})
+            # idle counts from when the command finished: a spec run longer than the idle limit (780 s) otherwise
+            # ended the session the moment it returned, and Processa lost it with "The container exited."
+            idle_since = time.monotonic()
             if command["kind"] == "close":
                 return "closed"
 
