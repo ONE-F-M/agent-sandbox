@@ -642,6 +642,8 @@ class TestingAgentCase(SessionCase):
                 return done("", self.yarn_check_rc)
             if args[1] == "install" and "--frozen-lockfile" in args:  # the app's own frontend folder, not the mobile app
                 return done("", 1 if "install" in self.spa_broken else 0, "frozen install failed" if "install" in self.spa_broken else "")
+            if args[1] == "build:oneai":
+                return done("", 1 if "oneai" in self.spa_broken else 0, "chat bundle build failed" if "oneai" in self.spa_broken else "")
             if args[1] == "build:spa":
                 return done("", 1 if "build" in self.spa_broken else 0, "spa build failed" if "build" in self.spa_broken else "")
             if args[1] == "install":
@@ -757,7 +759,7 @@ class TestPrepareSite(TestingAgentCase):
         self.assertEqual(len({u["email"] for u in result["users"]}), 3)
         order = [a[0] for a, _ in self.calls if a[0] != "git"]
         # migrate, the app's Vue install and build, the users script, mute_emails, the dump
-        self.assertEqual(order, ["bench", "yarn", "yarn", f"{self.bench}/env/bin/python", "bench", "mysqldump"])
+        self.assertEqual(order, ["bench", "yarn", "yarn", "yarn", f"{self.bench}/env/bin/python", "bench", "mysqldump"])
 
     def test_one_password_from_the_payload_is_used_for_every_user_and_never_leaks(self):
         _status, result = self.prepare()
@@ -909,6 +911,18 @@ class TestPrepareSite(TestingAgentCase):
         migrate_at = next(i for i, (a, _) in enumerate(self.calls) if a[:4] == ["bench", "--site", "sandbox", "migrate"])
         build_at = next(i for i, (a, _) in enumerate(self.calls) if a[:2] == ["yarn", "build:spa"])
         self.assertLess(migrate_at, build_at)
+
+    def test_the_chat_bundle_is_built_after_the_vue_app_so_the_chat_button_opens_a_panel(self):
+        _status, result = self.prepare()
+        self.assertEqual(result["status"], "prepared")
+        built = [a[1] for a, _ in self.calls if a[:2] in (["yarn", "build:spa"], ["yarn", "build:oneai"])]
+        self.assertEqual(built[-2:], ["build:spa", "build:oneai"])
+
+    def test_a_failing_chat_bundle_build_fails_the_prepare(self):
+        self.spa_broken = {"oneai"}
+        _status, result = self.prepare()
+        self.assertEqual((result["status"], result["step"]), ("failed", "build"))
+        self.assertIn("build:oneai", result["error"])
 
     def test_a_failing_vue_build_fails_the_prepare_before_any_user_or_snapshot_exists(self):
         self.spa_broken = {"build"}
