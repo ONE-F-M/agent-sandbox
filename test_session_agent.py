@@ -532,6 +532,26 @@ class TestTheLoop(SessionCase):
             self.assertEqual(session.run(), "idle")
         self.assertTrue(all(endpoint == "next_command" for endpoint, _ in client.sent))
 
+    def test_a_command_that_outlasts_the_idle_limit_does_not_end_the_session_when_it_returns(self):
+        # A 15 minute spec run (903 s) is longer than the limit (600 + 180 s). Idle counted from the command's start,
+        # so the next poll saw "idle", the agent exited, and Processa lost the session ("The container exited.").
+        session, client = self._session(idle_timeout_seconds=600)
+        clock = [0.0]
+        polls = iter([self._command(1, "tool", "read_file", args={"path": "processa/a.py"}), None, self._command(2, "close", "close")])
+
+        def call(endpoint, body, tries=None):
+            return {"accepted": True, "command": next(polls)} if endpoint == "next_command" else {"accepted": True}
+
+        def execute(command):
+            if command["seq"] == 1:
+                clock[0] += 903
+            return "ok", {}
+
+        client.call = call
+        with patch.object(agent.time, "monotonic", lambda: clock[0]), patch.object(agent.time, "sleep"), \
+                patch.object(session, "execute", side_effect=execute):
+            self.assertEqual(session.run(), "closed")
+
     def test_the_agent_waits_past_the_idle_timeout_so_processa_closes_the_session_first(self):
         session, _client = self._session(idle_timeout_seconds=600)
         self.assertEqual(session.idle_timeout, 600 + agent.IDLE_GRACE_SECONDS)
