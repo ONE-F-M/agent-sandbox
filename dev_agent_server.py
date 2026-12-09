@@ -1177,11 +1177,43 @@ async function assertStep(page, id, text) {
   let rows = [];
   try { rows = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {}
   rows.push({ criterion: String(id).split('.')[0].toUpperCase(), assertion: String(id) + ': ' + String(text), t_start });
+  const notes = browserNotes.get(info.outputDir);
+  if (notes) notes.last_step = (String(id) + ': ' + String(text)).slice(0, 160);
   fs.mkdirSync(info.outputDir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(rows));
   await page.waitForTimeout(CAPTION_MS);
   await page.evaluate(() => { const b = document.getElementById('sandbox-assert-caption'); if (b) b.remove(); }).catch(() => {});
 }
+
+// What the browser said while a test ran: console errors, uncaught page errors, requests that failed and responses of 400 or more,
+// and the last assertStep it reached. Kept for every test and written to diagnostics.json in the test's output folder only when the
+// test did not pass, so the run's result can say why a step timed out (a 404 on a script, a thrown error), not only that it did.
+const browserNotes = new Map();
+const bare = (url) => String(url).split('?')[0];
+function watch(page, key) {
+  if (!page || typeof page.on !== 'function') return;  // notes never break a test
+  const d = { page: '', last_step: '', page_errors: [], console_errors: [], failed_requests: [], http_errors: [] };
+  const add = (list, text) => { if (list.length < 5) list.push(String(text).slice(0, 200)); };
+  page.on('pageerror', (e) => add(d.page_errors, (e && e.message) || e));
+  page.on('console', (m) => { if (m.type() === 'error') add(d.console_errors, m.text()); });
+  page.on('requestfailed', (r) => add(d.failed_requests, r.method() + ' ' + bare(r.url()) + ' ' + ((r.failure() || {}).errorText || '')));
+  page.on('response', (r) => { if (r.status() >= 400) add(d.http_errors, r.status() + ' ' + r.request().method() + ' ' + bare(r.url())); });
+  browserNotes.set(key, d);
+}
+function saveNotes(page, info) {
+  const d = browserNotes.get(info.outputDir);
+  browserNotes.delete(info.outputDir);
+  if (!d || info.status === info.expectedStatus) return;
+  try { d.page = bare(page.url()); } catch (e) {}
+  const fs = require('fs');
+  fs.mkdirSync(info.outputDir, { recursive: true });
+  fs.writeFileSync(require('path').join(info.outputDir, 'diagnostics.json'), JSON.stringify(d));
+}
+try {
+  const hooks = require('@playwright/test').test;
+  hooks.beforeEach(async ({ page }, info) => { watch(page, info.outputDir); });
+  hooks.afterEach(async ({ page }, info) => { saveNotes(page, info); });
+} catch (e) {}
 
 // The pull request's diff against its base, from git in the app's checkout: { files, added, removed } (changed file names, added
 // lines and removed lines, without the + or -). For a criterion about the code itself (a docstring, a rename, a line in patches.txt)
@@ -1210,6 +1242,7 @@ const out = process.env.SPEC_OUTPUT_DIR;
 module.exports = defineConfig({
   testDir: __dirname, outputDir: out + '/artifacts', reporter: [['json', { outputFile: out + '/report.json' }]],
   workers: 1, retries: 1, timeout: 60000,
+  globalTimeout: 900000,  // 15 minutes for the whole run: what is not done by then is reported, not waited for
   use: { baseURL: process.env.SPEC_BASE_URL, locale: 'en-US', trace: 'off', launchOptions: { args: ['--no-sandbox', '--disable-dev-shm-usage'] } },
   projects: [
     { name: 'desktop', use: { viewport: { width: 1280, height: 720 }, video: { mode: 'on', size: { width: 1280, height: 720 } } } },
@@ -1410,6 +1443,39 @@ def _environment_reason(test):
     return None
 
 
+_RUN_LIMIT_NOTE = "the run reached its 15 minute limit before this test finished"
+_BROWSER_NOTES_MAX = 500  # of the 1,500 a failing assertion may hold
+
+
+def _browser_notes(folder):
+    """What the browser said during a test that did not pass (written by frappe-helpers.js), as one short line, or ''."""
+    try:
+        with open(os.path.join(folder, "diagnostics.json")) as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(d, dict):
+        return ""
+    parts = [f"last step reached: {d['last_step']}" if d.get("last_step") else "no assertion step was reached"]
+    for key, label in (("page_errors", "page errors"), ("console_errors", "console errors"),
+                       ("failed_requests", "failed requests"), ("http_errors", "HTTP errors")):
+        if d.get(key):
+            parts.append(f"{label}: " + " | ".join(str(x) for x in d[key][:3]))
+    if d.get("page"):
+        parts.append(f"page: {d['page']}")
+    return ("Browser: " + "; ".join(parts))[:_BROWSER_NOTES_MAX]
+
+
+def _with_browser_notes(message, notes):
+    """The failing assertion with the browser's notes after it; the notes keep their room when the message is long."""
+    message = _ANSI.sub("", message).strip()
+    if not notes:
+        return message[:_FAILING_ASSERTION_MAX]
+    if not message:
+        return notes
+    return message[:_FAILING_ASSERTION_MAX - len(notes) - 1] + "\n" + notes
+
+
 def _parse_report(report):
     """One entry per spec and viewport: file, criterion id, status, failing assertion, duration and video path. A spec skipped
     for missing data is Could not test with the reason it gave."""
@@ -1421,14 +1487,19 @@ def _parse_report(report):
             for test in spec.get("tests", []):
                 runs = test.get("results") or []
                 failing = next((r.get("error", {}).get("message") for r in runs if r.get("error")), None)
+                if not failing and any(r.get("status") == "interrupted" for r in runs):
+                    failing = _RUN_LIMIT_NOTE
                 video = next((a.get("path") for r in reversed(runs) for a in r.get("attachments", []) if a.get("name") == "video"), None)
+                last_bad = next((r for r in reversed(runs) if r.get("error")), None) or {}
+                bad_video = next((a.get("path") for a in last_bad.get("attachments", []) if a.get("name") == "video"), None)
+                notes = _browser_notes(os.path.dirname(bad_video)) if bad_video else ""
                 status = _TEST_STATUS.get(test.get("status"), "failed")
                 missing = _environment_reason(test) if status == "skipped" else None
                 results.append({
                     "file": spec.get("file") or file, "criterion": _criterion(spec.get("title"), spec.get("file") or file),
                     "title": spec.get("title"), "viewport": "mobile" if test.get("projectName") == "mobile" else "desktop",
                     "status": "could_not_test" if missing else status,
-                    "failing_assertion": _ANSI.sub("", failing).strip()[:_FAILING_ASSERTION_MAX] if failing else None,
+                    "failing_assertion": _with_browser_notes(failing, notes) if failing else None,
                     "duration_ms": int(sum(r.get("duration", 0) for r in runs)), "video": video,
                     **({"reason": missing} if missing else {}),
                 })
@@ -1658,6 +1729,26 @@ def run_pr_tests(target_app, args):
             "stdout_tail": out[-1500:], "stderr_tail": err[-1500:]}
 
 
+_NO_BASE_RUN = "no changed-behavior spec passed on the head, so none was run on the base: a spec that fails on the head says nothing about the change"
+_NOT_RUN_ON_BASE = "the specs in not_run_on_base failed on the head, so they were not run on the base"
+
+
+def _specs_worth_running_on_base(run_dir):
+    """(files to run, files left out). A changed-behavior spec is run on the base to show it fails there, which only means something
+    for one that passed on the head: one that failed on the head waits for the same thing again and tells nothing new. None for the
+    files when the head's results are not known or hold no changed-behavior spec, which runs the base as before."""
+    try:
+        with open(os.path.join(run_dir, "results-head.json")) as fh:
+            head = json.load(fh)
+    except (OSError, ValueError):
+        return None, []
+    tagged = [r for r in head if isinstance(r, dict) and "@changed-behavior" in (r.get("title") or "") and r.get("file")]
+    if not tagged:
+        return None, []
+    passed = sorted({r["file"] for r in tagged if r.get("status") in ("passed", "flaky")})
+    return passed, sorted({r["file"] for r in tagged} - set(passed))
+
+
 def run_specs_on_base(target_app, args):
     """AC3: restore the snapshot, check the base code out, restart the server, run only the changed-behavior specs."""
     run_id = args.get("run_id")
@@ -1668,6 +1759,9 @@ def run_specs_on_base(target_app, args):
     if not marker or "head_sha" not in marker:
         return _failed("not_prepared", _NOT_PREPARED)
     run_dir = _spec_run_dir(run_id)
+    to_run, not_run = _specs_worth_running_on_base(run_dir)
+    if to_run == []:  # nothing passed on the head, so there is nothing a base run could show
+        return _spec_result(run_id, [], code="base", base_sha=marker["base_sha"], not_run_on_base=not_run, note=_NO_BASE_RUN)
     app_dir = f"{BENCH_DIR}/apps/{target_app}"
     state_file = os.path.join(BENCH_DIR, "logs", "sandbox_services.json")
     try:
@@ -1693,10 +1787,10 @@ def run_specs_on_base(target_app, args):
     _pids, error = _start_services()
     if error:
         return _failed("start_services", error)
-    results, error = _run_playwright(run_id, run_dir, ["--grep", "@changed-behavior"], "base")
+    results, error = _run_playwright(run_id, run_dir, ["--grep", "@changed-behavior", *(to_run or [])], "base")
     if error:
         return _failed("run", error)
-    return _spec_result(run_id, results, code="base", base_sha=marker["base_sha"])
+    return _spec_result(run_id, results, code="base", base_sha=marker["base_sha"], **({"not_run_on_base": not_run, "note": _NOT_RUN_ON_BASE} if not_run else {}))
 
 
 def browser_snapshot(target_app, args):

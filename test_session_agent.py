@@ -1274,6 +1274,31 @@ class TestSpecs(TestingAgentCase):
         self.assertNotIn("dbsecret", " ".join(next(a for a, _ in self.calls if a[0] == "mysql")))
         self.assertEqual(env["MYSQL_PWD"], "dbsecret")
 
+    def head_results(self, *rows):
+        os.makedirs(self.run_dir, exist_ok=True)
+        with open(os.path.join(self.run_dir, "results-head.json"), "w") as fh:
+            json.dump([{"file": f, "title": t, "status": st, "viewport": "desktop"} for f, t, st in rows], fh)
+
+    def test_run_specs_on_base_runs_only_the_files_that_passed_on_the_head_and_names_the_rest(self):
+        self.write()
+        self.head_results(("ac1.spec.js", "AC1 a @changed-behavior", "passed"), ("ac2.spec.js", "AC2 b @changed-behavior", "failed"))
+        self.report = pw_report(("ac1.spec.js", "AC1 a @changed-behavior", "desktop", "unexpected", [("failed", "no user", None)]))
+        self.pinged[:] = [False, True]
+        result = srv.run_specs_on_base("processa", {"run_id": "run-1"})
+        self.assertEqual(self.argv("npx")[0][-3:], ["--grep", "@changed-behavior", "ac1.spec.js"])
+        self.assertEqual(result["not_run_on_base"], ["ac2.spec.js"])
+        self.assertIn("failed on the head", result["note"])
+
+    def test_run_specs_on_base_does_nothing_when_no_changed_behavior_spec_passed_on_the_head(self):
+        self.write()
+        self.head_results(("ac2.spec.js", "AC2 b @changed-behavior", "failed"))
+        self.stopped.clear()
+        result = srv.run_specs_on_base("processa", {"run_id": "run-1"})
+        self.assertEqual((result["status"], result["code"], result["results"]), ("specs_run", "base", []))
+        self.assertEqual(result["not_run_on_base"], ["ac2.spec.js"])
+        self.assertEqual([a for a, _ in self.calls if a[0] in ("mysql", "npx") or a[:2] == ["git", "checkout"]], [])
+        self.assertEqual(self.stopped, [])  # the head's site is left as it was
+
     def test_the_base_is_rebuilt_when_the_head_built_assets_and_a_failed_restore_stops_everything(self):
         self.write()
         marker = os.path.join(self.snapshots, "run-1.json")
