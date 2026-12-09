@@ -518,8 +518,9 @@ _PASSWORD_MAX = 128
 # Where a change needs a Desk bundle rebuilt: the app's public/ assets, plus its own frontend folder.
 _FRONTEND_DIRS = {"processa": ("frontend/",)}
 # `bench build` does not compile an app's own Vue app, so its pages (processa serves its whole UI from one) 404 on the site until
-# it is built: app -> (frontend folder, yarn script).
-_SPA_BUILDS = {"processa": ("frontend", "build:spa")}
+# it is built: app -> (frontend folder, yarn scripts). build:oneai makes the Chat bundle (public/one_ai/one-ai.iife.js), without which
+# the Chat button on an agent form opens no panel.
+_SPA_BUILDS = {"processa": ("frontend", ("build:spa", "build:oneai"))}
 
 
 def _exec(args, env=None, cwd=None, timeout=None, stdin=None):
@@ -768,13 +769,14 @@ def _build_spa(target_app):
     spec = _SPA_BUILDS.get(target_app)
     if not spec:
         return None
-    folder, script = os.path.join(BENCH_DIR, "apps", target_app, spec[0]), spec[1]
+    folder, scripts = os.path.join(BENCH_DIR, "apps", target_app, spec[0]), spec[1]
     install = _exec(["yarn", "install", "--frozen-lockfile"], cwd=folder, timeout=1800)  # frozen: yarn.lock is never rewritten
     if install.returncode != 0:
         return _failed("install", f"yarn install failed in {target_app}/{spec[0]}", build_tail=_tail(install))
-    build = _exec(["yarn", script], cwd=folder, timeout=3600)
-    if build.returncode != 0:
-        return _failed("build", f"yarn {script} failed in {target_app}/{spec[0]}", build_tail=_tail(build))
+    for script in scripts:
+        build = _exec(["yarn", script], cwd=folder, timeout=3600)
+        if build.returncode != 0:
+            return _failed("build", f"yarn {script} failed in {target_app}/{spec[0]}", build_tail=_tail(build))
     return None
 
 
