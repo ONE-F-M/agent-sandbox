@@ -272,6 +272,15 @@ class TestBakeWiring(unittest.TestCase):
         self.assertIn('"--verify"', (HERE / "bake_image.sh").read_text())
         self.assertIn("baseline.missing()", (HERE / "baseline_site.py").read_text())
 
+    def test_the_desk_build_covers_every_installed_app_whose_hooks_include_a_bundle(self):
+        """lending's hooks include lending.bundle.js on every desk page; an app left out of the build has no assets.json entry, so the browser
+        asks for the bare name and gets a 404. helpdesk stays out: its build breaks."""
+        line = next(l for l in (HERE / "Dockerfile.frappe_runtime").read_text().splitlines() if l.startswith("ARG DESK_BUILD_APPS="))
+        apps = line.split("=", 1)[1].split(",")
+        self.assertIn("lending", apps)
+        self.assertNotIn("helpdesk", apps)
+        self.assertTrue({"frappe", "erpnext", "hrms", "processa", "one_fm"} <= set(apps))
+
     def test_the_stub_variable_is_set_in_the_sandbox_image_only(self):
         self.assertIn("ENV SANDBOX_MODEL_STUB=1", (HERE / "Dockerfile.frappe_runtime").read_text())
         for other in ("deploy.py", "entrypoint.sh", "dev_agent_server.py", "session_agent.py"):

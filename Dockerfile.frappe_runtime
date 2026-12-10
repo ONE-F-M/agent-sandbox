@@ -146,7 +146,9 @@ USER frappe
 # Desk bundles (AC2). The ARG is declared in the same stage, right above the RUN
 # that uses it, so it is in scope here without any shell state from an earlier layer.
 # helpdesk is deliberately not in the list (its build breaks — see 03_install_requirements.sh).
-ARG DESK_BUILD_APPS=frappe,erpnext,hrms,processa,one_fm
+# lending is in it because its hooks include lending.bundle.js on every desk page: left out, assets.json has no entry for it and the browser
+# asks for /lending.bundle.js and gets a 404 (it builds in about 2 seconds and keeps the other entries).
+ARG DESK_BUILD_APPS=frappe,erpnext,hrms,lending,processa,one_fm
 RUN cd /home/frappe/frappe-bench && bench build --apps "${DESK_BUILD_APPS}"
 
 COPY --chown=frappe:frappe browser_smoke/ /opt/playwright-smoke/
