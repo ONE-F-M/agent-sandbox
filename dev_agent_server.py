@@ -2929,6 +2929,128 @@ def _tests_for_tree(target_app, base_branch=None):
     return result
 
 
+_lint_results = {}
+_RUFF_CONFIG_FILES = ("ruff.toml", ".ruff.toml")
+_ESLINT_CONFIG = re.compile(r"^(eslint\.config\.[cm]?js|\.eslintrc(\.(c?js|json|ya?ml))?)$")
+_ESLINT_EXTENSIONS = (".js", ".mjs", ".cjs", ".vue")
+_LINT_TIMEOUT_SECONDS = 300
+
+
+def _has_ruff_config(app_dir):
+    if any(os.path.isfile(os.path.join(app_dir, name)) for name in _RUFF_CONFIG_FILES):
+        return True
+    pyproject = os.path.join(app_dir, "pyproject.toml")
+    if not os.path.isfile(pyproject):
+        return False
+    with open(pyproject, encoding="utf-8") as handle:
+        return "[tool.ruff" in handle.read()
+
+
+def _ruff_findings(app_dir, files):
+    """(findings, None) from ruff on the files with the repo's own configuration, or (None, why ruff did not run)."""
+    if not shutil.which("ruff"):
+        return None, "ruff is not installed in the sandbox image"
+    if not _has_ruff_config(app_dir):
+        return None, "the repo has no ruff configuration"
+    run = _run(
+        f"cd {shlex.quote(app_dir)} && ruff check --output-format json --no-cache --force-exclude -- "
+        + " ".join(shlex.quote(f) for f in files),
+        timeout=_LINT_TIMEOUT_SECONDS,
+    )
+    if run.returncode not in (0, 1):
+        return None, f"ruff failed: {(run.stderr or run.stdout)[-300:].strip()}"
+    try:
+        report = json.loads(run.stdout or "[]")
+    except ValueError:
+        return None, "ruff printed no readable report"
+    return [
+        {"file": os.path.relpath(os.path.realpath(item["filename"]), os.path.realpath(app_dir)), "line": item["location"]["row"],
+         "rule": item.get("code"), "message": item["message"]}
+        for item in report
+    ], None
+
+
+def _eslint_folder(app_dir, rel_path):
+    """The nearest folder at or above the file, inside app_dir, that holds an ESLint configuration; None when there is none."""
+    folder = os.path.dirname(os.path.join(app_dir, rel_path))
+    while True:
+        if any(_ESLINT_CONFIG.match(name) for name in os.listdir(folder)):
+            return folder
+        if folder == app_dir:
+            return None
+        folder = os.path.dirname(folder)
+
+
+def _eslint_findings(app_dir, files):
+    """(findings, not-run reasons) from ESLint on the files, run in the folder of each one's own configuration."""
+    by_folder = {}
+    for rel_path in files:
+        by_folder.setdefault(_eslint_folder(app_dir, rel_path), []).append(rel_path)
+    findings, reasons = [], []
+    for folder, rel_paths in by_folder.items():
+        if folder is None:
+            reasons.append("eslint: the repo has no eslint configuration for " + ", ".join(rel_paths[:3]))
+            continue
+        label = os.path.relpath(folder, app_dir)
+        binary = os.path.join(folder, "node_modules", ".bin", "eslint")
+        if not os.path.isfile(binary):
+            reasons.append(f"eslint: not installed in {label} (no node_modules)")
+            continue
+        names = [os.path.relpath(os.path.join(app_dir, p), folder) for p in rel_paths]
+        run = _run(
+            f"cd {shlex.quote(folder)} && node_modules/.bin/eslint --format json --no-warn-ignored -- "
+            + " ".join(shlex.quote(n) for n in names),
+            timeout=_LINT_TIMEOUT_SECONDS,
+        )
+        problems = _lint_problems(run.stdout, folder, app_dir) if run.returncode in (0, 1) else None
+        if problems is None:
+            reasons.append(f"eslint: failed in {label}: {(run.stderr or run.stdout)[-300:].strip()}")
+            continue
+        findings += problems
+    return findings, reasons
+
+
+def _lint_summary(lint):
+    if lint["passed"] is None:
+        return "Lint: not run (" + "; ".join(lint["not_run"]) + ")"
+    line = "Lint: passed" if lint["passed"] else "Lint: failed"
+    return line + (" (not run: " + "; ".join(lint["not_run"]) + ")" if lint["not_run"] else "")
+
+
+def _lint_changed(target_app, base_branch=None):
+    """Lint the files changed on the working branch (ruff for Python, ESLint for JavaScript and Vue). Advisory: findings, never a raise."""
+    app_dir = f"{BENCH_DIR}/apps/{target_app}"
+    changed = dict.fromkeys([*_changed_paths(target_app, base_branch), *_pending_paths(target_app)])
+    paths = [p for p in changed if os.path.isfile(os.path.join(app_dir, p))]
+    python = [p for p in paths if p.endswith(".py")]
+    js = [p for p in paths if p.endswith(_ESLINT_EXTENSIONS)]
+    findings, not_run, ran = [], [], False
+    if python:
+        found, reason = _ruff_findings(app_dir, python)
+        ran = ran or found is not None
+        findings += found or []
+        not_run += [f"ruff: {reason}"] if reason else []
+    if js:
+        found, reasons = _eslint_findings(app_dir, js)
+        ran = ran or len(reasons) < len({_eslint_folder(app_dir, p) for p in js})
+        findings += found
+        not_run += reasons
+    if not python and not js:
+        not_run.append("no Python or JavaScript files changed")
+    lint = {"passed": (not findings) if ran else None, "findings": findings[:_MAX_LINT_PROBLEMS], "not_run": not_run}
+    return {**lint, "summary": _lint_summary(lint)}
+
+
+def _lint_for_tree(target_app, base_branch=None):
+    """_lint_changed for the tree as it stands, reusing the last result while the tree has not changed."""
+    key = (target_app, _tree_fingerprint(target_app))
+    if key not in _lint_results:
+        if len(_lint_results) >= _TEST_RESULTS_KEPT:
+            _lint_results.pop(next(iter(_lint_results)))
+        _lint_results[key] = _lint_changed(target_app, base_branch)
+    return _lint_results[key]
+
+
 def _collect_changed_files(target_app, base_branch=None):
     """{repo-relative path: final content, or None for a deleted file} for every
     file changed on the working branch: committed there by the fast tools
@@ -3178,7 +3300,7 @@ def _squash_and_push(target_app, head_branch, base_branch, files, title, github_
 def _open_pr(
     target_app, git_branch, work_item_description, files, github_token, correlation_id, agent_report,
     tests_passed=True, stderr_tail="", work_item_id=None, agent_name="Dev Agent", title=None, pr_type=None,
-    failing_tests=None, stdout="", build=None,
+    failing_tests=None, stdout="", build=None, lint=None,
 ):
     """Create a branch off git_branch, commit every changed file via the
     Contents API, and open a PR. Returns (pr_url, None) on success or
@@ -3219,6 +3341,10 @@ def _open_pr(
         )
     build_line = "Build: not run on this tree" if build is None else "Build: passed" if build else "Build: failed"
     testing_section += f"\n\n{build_line}"
+    if lint:
+        testing_section += f"\n\n{lint['summary']}"
+        if lint["passed"] is False:
+            testing_section += "\n\n" + "\n".join(f"- `{f['file']}:{f['line']}` {f['rule']} {f['message']}" for f in lint["findings"])
     work_item_line = f"Work Item: **{work_item_id}**\n\n" if work_item_id else ""
     body = work_item_line + _pr_body(f"{BENCH_DIR}/apps/{target_app}", agent_report, file_list, testing_section)
 
@@ -3568,7 +3694,7 @@ def _tool_run_tests(target_app, args, base_branch=None):
     passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, base_branch)
     return {
         "passed": passed, "stdout_tail": stdout[-2000:], "stderr_tail": stderr[-2000:],
-        "failing_tests": failing_tests,
+        "failing_tests": failing_tests, "lint": _lint_for_tree(target_app, base_branch),
     }
 
 
@@ -3603,6 +3729,7 @@ def _tool_open_pull_request(target_app, args, run_ctx):
         agent_name=run_ctx.get("agent_name") or "Dev Agent",
         title=args.get("title"), pr_type=args.get("type"),
         failing_tests=failing_tests, stdout=stdout, build=build,
+        lint=_lint_for_tree(target_app, run_ctx["git_branch"]),
     )
     if pr_url:
         return {"pr_url": pr_url, "tests_passed": passed, "failing_tests": failing_tests}

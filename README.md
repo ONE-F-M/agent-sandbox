@@ -603,9 +603,12 @@ With it ticked, a Job that cannot start or does not answer makes the call fail (
   afterwards. `frappe/lms` `develop` now requires Python 3.14 and this image is 3.11, so that order aborted the clone stage.
   `clone_app_pinned_first` (in `lib_clone_functions.sh`) clones, pins, then installs. If another app's tip stops installing the
   same way, use it for that app too.
-- **No coverage/lint step.** The coding loop's only signal is
-  pass/fail from the target app's existing test suite — it doesn't run a
-  linter or report coverage.
+- **`run_tests` lints the changed files, and only those.** The tool result has a `lint` section (`passed`, `findings` as
+  file, line, rule and message, `not_run` reasons, and a `summary` line). Python files go through `ruff check` with the repo's own
+  `pyproject.toml` or `ruff.toml`; `.js`, `.mjs`, `.cjs` and `.vue` files go through the `node_modules/.bin/eslint` of the folder that
+  holds their ESLint config. A missing linter, config or `node_modules` gives "Lint: not run" with the reason, and the tests run as before.
+  Lint is advisory: the pull request body shows `Lint: passed` or `Lint: failed` under the test result and the PR opens either way.
+  There is no coverage step.
 - **Retry-on-failure is available but unproven end-to-end.** The coding
   loop's tools let the model call `run_tests`, see a failure, revise a
   file, and retry — all within one dispatch — but every real failure seen

@@ -2281,3 +2281,136 @@ class TestOpenPullRequestStatusFollowsTheTests(unittest.TestCase):
     def test_no_pr_reports_tests_failed(self):
         body = self._callback_body({"error": "push refused", "tests_passed": True})
         self.assertEqual(body["status"], "tests_failed")
+
+
+def _completed(stdout="", code=0, stderr=""):
+    return srv.subprocess.CompletedProcess("c", code, stdout, stderr)
+
+
+class TestLintRunsOnTheChangedFilesOnly(unittest.TestCase):
+    def setUp(self):
+        self.bench = tempfile.mkdtemp()
+        self.app = os.path.join(self.bench, "apps", "processa")
+        os.makedirs(self.app)
+        self.addCleanup(shutil.rmtree, self.bench)
+        bench = patch.object(srv, "BENCH_DIR", self.bench)
+        bench.start()
+        self.addCleanup(bench.stop)
+
+    def _file(self, rel, text=""):
+        path = os.path.join(self.app, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def _lint(self, changed, run=None, ruff="/usr/local/bin/ruff"):
+        with patch.object(srv, "_changed_paths", return_value=changed), patch.object(
+            srv, "_pending_paths", return_value=set()
+        ), patch.object(srv.shutil, "which", return_value=ruff), patch.object(srv, "_run", return_value=run) as run_mock:
+            return srv._lint_changed("processa", "staging"), run_mock
+
+    def _ruff_report(self, name="a.py"):
+        return srv.json.dumps([{
+            "code": "F841", "message": "Local variable `x` is assigned to but never used",
+            "filename": os.path.join(self.app, name), "location": {"row": 3, "column": 5},
+        }])
+
+    def test_a_ruff_finding_on_a_changed_file_is_reported_with_file_line_and_rule(self):
+        self._file("pyproject.toml", "[tool.ruff]\nline-length = 110\n")
+        self._file("a.py")
+        self._file("untouched.py")
+        lint, run = self._lint(["a.py"], _completed(self._ruff_report(), 1))
+        self.assertFalse(lint["passed"])
+        self.assertEqual(lint["findings"], [{"file": "a.py", "line": 3, "rule": "F841", "message": "Local variable `x` is assigned to but never used"}])
+        self.assertEqual(lint["summary"], "Lint: failed")
+        self.assertIn("a.py", run.call_args.args[0])
+        self.assertNotIn("untouched.py", run.call_args.args[0])
+
+    def test_a_clean_changed_file_passes(self):
+        self._file("ruff.toml", "line-length = 110\n")
+        self._file("a.py")
+        lint, _run = self._lint(["a.py"], _completed("[]"))
+        self.assertTrue(lint["passed"])
+        self.assertEqual(lint["summary"], "Lint: passed")
+
+    def test_a_missing_ruff_is_not_run_with_the_reason_and_runs_nothing(self):
+        self._file("pyproject.toml", "[tool.ruff]\n")
+        self._file("a.py")
+        lint, run = self._lint(["a.py"], ruff=None)
+        self.assertIsNone(lint["passed"])
+        self.assertIn("Lint: not run", lint["summary"])
+        self.assertIn("ruff is not installed", lint["summary"])
+        run.assert_not_called()
+
+    def test_a_repo_without_ruff_configuration_is_not_run(self):
+        self._file("pyproject.toml", "[project]\nname = 'x'\n")
+        self._file("a.py")
+        lint, run = self._lint(["a.py"], _completed("[]"))
+        self.assertIsNone(lint["passed"])
+        self.assertIn("no ruff configuration", lint["summary"])
+        run.assert_not_called()
+
+    def test_a_deleted_file_is_not_linted(self):
+        lint, run = self._lint(["gone.py"], _completed("[]"))
+        self.assertIsNone(lint["passed"])
+        self.assertIn("no Python or JavaScript files changed", lint["summary"])
+        run.assert_not_called()
+
+    def test_an_eslint_finding_on_a_changed_vue_file_joins_the_same_section(self):
+        self._file("frontend/eslint.config.mjs")
+        self._file("frontend/node_modules/.bin/eslint")
+        self._file("frontend/src/A.vue")
+        report = srv.json.dumps([{
+            "filePath": os.path.join(self.app, "frontend/src/A.vue"),
+            "messages": [{"line": 7, "column": 1, "message": "'x' is defined but never used", "ruleId": "no-unused-vars"}],
+        }])
+        lint, run = self._lint(["frontend/src/A.vue"], _completed(report, 1))
+        self.assertFalse(lint["passed"])
+        self.assertEqual(lint["findings"][0]["file"], "frontend/src/A.vue")
+        self.assertEqual((lint["findings"][0]["line"], lint["findings"][0]["rule"]), (7, "no-unused-vars"))
+        self.assertIn("src/A.vue", run.call_args.args[0])
+
+    def test_eslint_without_node_modules_is_not_run(self):
+        self._file("frontend/eslint.config.mjs")
+        self._file("frontend/src/A.vue")
+        lint, run = self._lint(["frontend/src/A.vue"], _completed("[]"))
+        self.assertIsNone(lint["passed"])
+        self.assertIn("no node_modules", lint["summary"])
+        run.assert_not_called()
+
+    def test_the_run_tests_result_carries_the_lint_section_next_to_the_tests(self):
+        lint = {"passed": False, "findings": [], "not_run": [], "summary": "Lint: failed"}
+        with patch.object(srv, "_tests_for_tree", return_value=(True, "out", "", [])), patch.object(
+            srv, "_lint_for_tree", return_value=lint
+        ):
+            result = srv._tool_run_tests("processa", {}, "staging")
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["lint"], lint)
+
+    def test_the_pull_request_body_shows_lint_under_the_tests_and_still_opens_when_it_failed(self):
+        lint = {"passed": False, "summary": "Lint: failed", "not_run": [],
+                "findings": [{"file": "a.py", "line": 3, "rule": "F841", "message": "unused"}]}
+        calls = []
+
+        def fake(method, url, token, ok=(200, 201), json_body=None):
+            calls.append((method, url, json_body))
+            return {"html_url": "https://github.com/x/y/pull/7", "number": 7}
+
+        with patch.object(srv, "_repo_for_local_clone", return_value="x/y"), patch.object(
+            srv, "_github_request", side_effect=fake
+        ), patch.object(srv, "_pending_paths", return_value=set()):
+            pr_url, err = srv._open_pr("processa", "staging", "Fix.", {"a.py": "x"}, "t", "c", "done", lint=lint)
+        body = next(c[2]["body"] for c in calls if c[0] == "POST" and c[1].endswith("/pulls"))
+        self.assertEqual((pr_url, err), ("https://github.com/x/y/pull/7", None))
+        self.assertIn("Tests passed.", body)
+        self.assertIn("Lint: failed", body)
+        self.assertIn("`a.py:3` F841 unused", body)
+
+    def test_an_unchanged_tree_is_linted_once(self):
+        srv._lint_results.clear()
+        with patch.object(srv, "_tree_fingerprint", return_value="t1"), patch.object(
+            srv, "_lint_changed", return_value={"passed": True}
+        ) as lint:
+            srv._lint_for_tree("processa", "staging")
+            srv._lint_for_tree("processa", "staging")
+        lint.assert_called_once()
