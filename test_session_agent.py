@@ -986,6 +986,52 @@ class TestCheckoutPrHead(TestingAgentCase):
         self._repoint_pr("processa/b.py", "moved\n")
         self.assertNotEqual(git(self.app, "rev-parse", "HEAD"), self.pr_sha)
 
+    def _publish_merge(self, base_moves=True, merged_head=None):
+        """Publish refs/pull/5/merge as GitHub does: the PR head merged into the base. With base_moves, staging has gained a commit
+        since the PR was branched, so the merge holds that commit too. merged_head is the head the merge is made from."""
+        git(self.pr, "fetch", "-q", "origin", "staging")
+        git(self.pr, "checkout", "-q", "-f", "-B", "base", "FETCH_HEAD")
+        if base_moves:
+            with open(os.path.join(self.pr, "newer.txt"), "w") as fh:
+                fh.write("landed on staging after the PR was branched\n")
+            git(self.pr, "add", "-A")
+            git(self.pr, "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "-m", "newer")
+            git(self.pr, "push", "-q", "origin", "HEAD:staging")
+        self.base_tip = git(self.pr, "rev-parse", "HEAD")
+        git(self.pr, "-c", "user.email=a@b", "-c", "user.name=t", "merge", "-q", "--no-ff", "-m", "merge", merged_head or self.pr_sha)
+        git(self.pr, "push", "-q", "-f", "origin", "HEAD:refs/pull/5/merge")
+        self.merge_sha = git(self.pr, "rev-parse", "HEAD")
+
+    def test_the_merge_commit_is_what_gets_checked_out_when_github_has_one_for_this_head(self):
+        self._publish_merge()
+        _status, result = self.checkout()
+        self.assertEqual((result["status"], result["tested"]), ("ready", "merge"))
+        self.assertEqual(git(self.app, "rev-parse", "HEAD"), self.merge_sha)
+        self.assertEqual((result["merge_sha"], result["pr_head_sha"], result["base_sha"]), (self.merge_sha, self.pr_sha, self.base_tip))
+        self.assertTrue(os.path.exists(os.path.join(self.app, "newer.txt")))  # what staging gained since the branch is in the tested tree
+        marker = json.load(open(os.path.join(self.snapshots, "run-1.json")))
+        self.assertEqual((marker["head_sha"], marker["base_sha"], marker["pr_head_sha"], marker["tested"]),
+                         (self.merge_sha, self.base_tip, self.pr_sha, "merge"))
+
+    def test_the_changed_files_are_the_pull_requests_own_not_what_staging_gained_since(self):
+        self._publish_merge()
+        self.assertEqual(self.checkout()[1]["changed_files"], 1)  # processa/b.py only; newer.txt came from staging
+
+    def test_a_pull_request_with_no_merge_commit_is_tested_at_its_head_and_says_why(self):
+        _status, result = self.checkout()
+        self.assertEqual((result["status"], result["tested"]), ("ready", "head"))
+        self.assertEqual(git(self.app, "rev-parse", "HEAD"), self.pr_sha)
+        self.assertIn("no merge commit", result["merge_note"])
+        self.assertNotIn("merge_sha", result)
+
+    def test_a_merge_commit_made_from_an_older_head_is_not_trusted(self):
+        old_head = self.pr_sha
+        self._repoint_pr("processa/b.py", "pushed again\n")
+        self._publish_merge(merged_head=old_head)  # GitHub has not recomputed the merge for the new head yet
+        _status, result = self.checkout()
+        self.assertEqual((result["tested"], git(self.app, "rev-parse", "HEAD")), ("head", self.pr_sha))
+        self.assertIn("being recomputed", result["merge_note"])
+
     def test_frontend_or_public_changes_trigger_one_build_and_backend_only_does_not(self):
         self.assertFalse(self.checkout()[1]["built_assets"])
         self.assertEqual(self.argv("bench", "build"), [])
@@ -1186,6 +1232,36 @@ class TestSpecs(TestingAgentCase):
         result = srv.run_specs("processa", {"run_id": "run-1"})
         self.assertEqual(result["step"], "no_specs")
         self.assertEqual(self.argv("npx"), [])
+
+    def test_a_spec_may_not_set_its_own_time_limit_above_90_seconds(self):
+        for text in ("test.setTimeout(240000);", "test.setTimeout(240_000)", "test.setTimeout(4 * 60000)", "test.setTimeout( 91000 )"):
+            result = self.write(content=f"test('x', async () => {{ {text} }});\n")
+            self.assertIn("error", result, text)
+            self.assertIn("90000 ms", result["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "ac1.spec.js")))
+        for text in ("test.setTimeout(90000);", "test.setTimeout(60_000)", "page.setDefaultTimeout(240000)", "test.setTimeout(1.5 * 60)"):
+            self.assertIn("written", self.write(content=f"test('x', async () => {{ {text} }});\n"), text)
+
+    def test_the_same_specs_are_not_run_again_on_the_head_after_they_failed_and_a_changed_spec_is(self):
+        self.write("ac1.spec.js")
+        self.report = pw_report(("ac1.spec.js", "AC1 opens the chat @ui", "desktop", "unexpected", [("failed", "boom", "/o/v.webm")]))
+        first = srv.run_specs("processa", {"run_id": "run-1"})
+        self.assertEqual(first["summary"], {"failed": 1})
+        self.calls.clear()
+        again = srv.run_specs("processa", {"run_id": "run-1"})
+        self.assertEqual((again["status"], again["step"]), ("failed", "repeat"))
+        self.assertIn("ac1.spec.js (desktop)", again["failing"][0])
+        self.assertIn("run_specs_on_base", again["error"])
+        self.assertEqual(self.argv("npx"), [])  # nothing was started
+        self.write("ac1.spec.js", content="test('y', async () => {});\n")  # the spec checks something else now
+        self.assertEqual(srv.run_specs("processa", {"run_id": "run-1"})["status"], "specs_run")
+        self.assertEqual(len(self.argv("npx")), 1)
+
+    def test_specs_that_passed_can_be_run_again(self):
+        self.write("ac1.spec.js")
+        self.report = pw_report(("ac1.spec.js", "AC1 opens the chat @ui", "desktop", "expected", [("passed", None, "/o/v.webm")]))
+        self.assertEqual(srv.run_specs("processa", {"run_id": "run-1"})["status"], "specs_run")
+        self.assertEqual(srv.run_specs("processa", {"run_id": "run-1"})["status"], "specs_run")
 
     def test_specs_run_in_chromium_with_the_fixed_config_and_report_json_per_spec(self):
         self.write("ac1.spec.js"), self.write("ac2.spec.js")

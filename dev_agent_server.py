@@ -985,9 +985,25 @@ def _start_preview(app_dir, state_file):
     return None, f"the mobile preview did not answer on {MOBILE_URL}: {tail}"
 
 
+def _merge_commit(app_dir, number, head_sha, github_token):
+    """GitHub's own merge of the pull request into its base (refs/pull/<N>/merge), which is what CI tests and what will land:
+    (merge sha, the base commit it merges into, None). A pull request that conflicts has none, and one whose merge commit was made
+    from an older head is being recomputed; either gives (None, None, why) and the head is tested instead."""
+    with _authed_remote(app_dir, github_token):
+        fetch = _exec(["git", "fetch", "origin", f"refs/pull/{number}/merge"], cwd=app_dir, timeout=600)
+    if fetch.returncode != 0:
+        return None, None, "GitHub has no merge commit for this pull request (it may conflict with its base), so its head was tested"
+    merge = _exec(["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cwd=app_dir).stdout.strip()
+    parents = _exec(["git", "rev-list", "--parents", "-n", "1", merge], cwd=app_dir).stdout.split() if _SHA.match(merge) else []
+    if len(parents) != 3 or parents[2] != head_sha or not _SHA.match(parents[1]):
+        return None, None, "GitHub's merge commit was not made from this head (it is being recomputed), so the head was tested"
+    return merge, parents[1], None
+
+
 def checkout_pr_head(target_app, payload):
-    """AC2-AC5: fetch refs/pull/<N>/head, check out that exact commit, rebuild assets only for frontend changes,
-    migrate, and only then start serve + one worker and wait for /api/method/ping. Fetch and checkout only."""
+    """AC2-AC5: fetch refs/pull/<N>/head, then check out GitHub's merge of it into the base (refs/pull/<N>/merge) when there is one
+    for this head, else the head itself, so a branch that is behind its base cannot hide a fix or fail on one. Rebuild assets only for
+    frontend changes, migrate, and only then start serve + one worker and wait for /api/method/ping. Fetch and checkout only."""
     error = _check_run_id(payload.get("run_id")) or _check_pr_number(payload.get("pr_number")) or _check_app(target_app)
     if error:
         return _failed("validate", error)
@@ -1009,11 +1025,13 @@ def checkout_pr_head(target_app, payload):
     sha = _exec(["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cwd=app_dir).stdout.strip()
     if not _SHA.match(sha):
         return _failed("fetch", "could not resolve the fetched pull request head")
-    checkout = _exec(["git", "checkout", "-f", "--detach", sha], cwd=app_dir)
-    if checkout.returncode != 0 or _exec(["git", "rev-parse", "HEAD"], cwd=app_dir).stdout.strip() != sha:
-        return _failed("checkout", f"git checkout of {sha} failed", detail=_tail(checkout, github_token))
+    merge_sha, merge_base, merge_note = _merge_commit(app_dir, number, sha, github_token)
+    tested, base_sha = (merge_sha, merge_base) if merge_sha else (sha, prepared["base_sha"])
+    checkout = _exec(["git", "checkout", "-f", "--detach", tested], cwd=app_dir)
+    if checkout.returncode != 0 or _exec(["git", "rev-parse", "HEAD"], cwd=app_dir).stdout.strip() != tested:
+        return _failed("checkout", f"git checkout of {tested} failed", detail=_tail(checkout, github_token))
 
-    diff = _exec(["git", "diff", "--name-only", prepared["base_sha"], sha], cwd=app_dir)
+    diff = _exec(["git", "diff", "--name-only", base_sha, tested], cwd=app_dir)
     if diff.returncode != 0:
         return _failed("diff", "git diff of base against the pull request head failed", detail=_tail(diff, github_token))
     paths = [p for p in diff.stdout.splitlines() if p]
@@ -1039,7 +1057,10 @@ def checkout_pr_head(target_app, payload):
     pids, error = _start_services()
     if error:
         return _failed("start_services", error, pr_head_sha=sha)
-    record = {**prepared, "head_sha": sha, "built_assets": built}
+    # head_sha and base_sha are the two commits the checkout sits between, which is what h.diff() and run_specs_on_base read; they are
+    # the merge and its base when the merge was tested. pr_head_sha is always the pull request's own head.
+    record = {**prepared, "head_sha": tested, "base_sha": base_sha, "pr_head_sha": sha, "built_assets": built,
+              "tested": "merge" if merge_sha else "head"}
     extra = {}
     if mobile:
         preview_pid, error = _start_preview(app_dir, os.path.join(BENCH_DIR, "logs", "sandbox_services.json"))
@@ -1049,7 +1070,8 @@ def checkout_pr_head(target_app, payload):
         extra = {"mobile_url": MOBILE_URL, "preview_pid": preview_pid}
     with open(marker_path, "w") as fh:
         json.dump(record, fh)
-    return {"status": "ready", "run_id": run_id, "pr_number": number, "pr_head_sha": sha, "base_sha": prepared["base_sha"],
+    return {"status": "ready", "run_id": run_id, "pr_number": number, "pr_head_sha": sha, "base_sha": base_sha,
+            "tested": record["tested"], **({"merge_sha": merge_sha} if merge_sha else {"merge_note": merge_note}),
             "changed_files": len(paths), "built_assets": built, "port": SERVE_PORT, "serve_pid": pids[0], "worker_pid": pids[1],
             "ping": "pong", **extra}
 
@@ -1060,6 +1082,10 @@ def checkout_pr_head(target_app, payload):
 SPECS_DIR = os.environ.get("SPECS_DIR", "/home/frappe/specs")
 SPEC_FILE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.spec\.(?:js|mjs|ts)\Z")
 SPEC_MAX_BYTES = 100_000
+# A spec sets its own limit with test.setTimeout(ms), which beats the config's 60 s. One at 240 s made a failing mobile spec cost 509 s
+# (its own limit, twice, with the retry), so a spec may ask for no more than this.
+SPEC_TEST_TIMEOUT_MAX_MS = 90_000
+_SET_TIMEOUT = re.compile(r"\.setTimeout\(\s*([0-9][0-9_]*)\s*(?:\*\s*([0-9][0-9_]*))?\s*\)")
 SPEC_TIMEOUT_SECONDS = 1800
 SNAPSHOT_TIMEOUT_SECONDS = 60
 _PUBLIC_SNAPSHOT_ENV = ("PATH", "HOME", "NODE_PATH", "LANG", "TMPDIR")
@@ -1385,6 +1411,11 @@ def write_spec(target_app, args):
         return {"error": f"file {name!r} must be a plain file name ending in .spec.js, .spec.mjs or .spec.ts."}
     if not isinstance(content, str) or not content.strip() or len(content.encode()) > SPEC_MAX_BYTES:
         return {"error": f"content must be non-empty text of at most {SPEC_MAX_BYTES} bytes."}
+    for found in _SET_TIMEOUT.finditer(content):
+        ms = int(found.group(1).replace("_", "")) * (int(found.group(2).replace("_", "")) if found.group(2) else 1)
+        if ms > SPEC_TEST_TIMEOUT_MAX_MS:
+            return {"error": f"test.setTimeout({ms}) is longer than the {SPEC_TEST_TIMEOUT_MAX_MS} ms a spec may take. Shorten it, "
+                             "or split the spec: a test that needs longer is waiting for something that is not coming."}
     run_dir = _spec_run_dir(run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, name), "w") as fh:
@@ -1683,10 +1714,46 @@ def run_specs(target_app, args):
     run_dir = _spec_run_dir(run_id)
     if not (os.path.isdir(run_dir) and any(SPEC_FILE.match(f) for f in os.listdir(run_dir))):
         return _failed("no_specs", "no specs were written for this run: call write_spec first")
+    fingerprint = _specs_fingerprint(run_dir)
+    repeated = _same_failures_as_last_run(run_dir, fingerprint)
+    if repeated:
+        return _failed("repeat", "these specs, unchanged, already ran on this site and failed: " + "; ".join(repeated) +
+                       ". Running them again fails the same way and costs up to 15 minutes. Change what a spec checks, or call "
+                       "run_specs_on_base to see whether the base fails the same way, or report these as Fail.", failing=repeated)
     results, error = _run_playwright(run_id, run_dir, [], "head")
     if error:
         return _failed("run", error)
+    _remember_failures(run_dir, fingerprint, results)
     return _spec_result(run_id, results, code="head")
+
+
+def _specs_fingerprint(run_dir):
+    """One hash of every spec file's name and content in the run folder, without the pause a run appends to each (_hold_last_frame)."""
+    digest = hashlib.sha256()
+    for name in sorted(f for f in os.listdir(run_dir) if SPEC_FILE.match(f)):
+        with open(os.path.join(run_dir, name)) as fh:
+            text = fh.read().split("\n" + _HOLD_MARKER)[0].rstrip("\n")
+        digest.update(name.encode() + b"\0" + text.encode() + b"\0")
+    return digest.hexdigest()
+
+
+def _failing_ids(results):
+    return sorted(f"{r['file']} ({r['viewport']}): {r['title']}" for r in results if r["status"] == "failed")
+
+
+def _remember_failures(run_dir, fingerprint, results):
+    with open(os.path.join(run_dir, "last-head-run.json"), "w") as fh:
+        json.dump({"fingerprint": fingerprint, "failing": _failing_ids(results)}, fh)
+
+
+def _same_failures_as_last_run(run_dir, fingerprint):
+    """The failing tests of the last head run when it ran these same specs and some failed, else []."""
+    try:
+        with open(os.path.join(run_dir, "last-head-run.json")) as fh:
+            last = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return last.get("failing") or [] if last.get("fingerprint") == fingerprint else []
 
 
 _TEST_FILE = re.compile(r"(^|/)(test_[^/]+\.py|[^/]+\.test\.(m?js|ts))$")
@@ -1709,7 +1776,7 @@ def run_pr_tests(target_app, args):
         return _failed("diff", "git diff of base against the pull request head failed", detail=_tail(diff))
     paths = [p for p in diff.stdout.splitlines() if p]
     tests_changed = [p for p in paths if _TEST_FILE.search(p)]
-    base = {"status": "pr_tests_run", "run_id": run_id, "pr_head_sha": prepared["head_sha"], "tests_changed": tests_changed[:50]}
+    base = {"status": "pr_tests_run", "run_id": run_id, "pr_head_sha": prepared.get("pr_head_sha") or prepared["head_sha"], "tests_changed": tests_changed[:50]}
     modules = [] if target_app in PYTHON_TEST_APPS or target_app == MOBILE_APP else _test_modules_for(app_dir, paths)[:_MAX_TEST_MODULES]
     if not modules:
         return {**base, "outcome": "no_tests", "modules": [], "failing": []}
