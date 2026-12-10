@@ -232,7 +232,8 @@ class TestSlowCommands(SessionCase):
 
     def test_finalize_pushes_then_opens_the_pull_request_and_returns_its_url(self):
         session, _ = self._edited()
-        with patch.object(srv, "_tool_open_pull_request", return_value={"pr_url": "https://github.com/o/r/pull/9"}) as open_pr:
+        opened = {"pr_url": "https://github.com/o/r/pull/9", "tests_passed": True, "test_outcome": "passed"}
+        with patch.object(srv, "_tool_open_pull_request", return_value=opened) as open_pr:
             status, result = session.execute(self._command(2, "finalize", "open_pull_request", args={"summary": "Did it."}, work_item_description="Fix it."))
         self.assertEqual((status, result["status"], result["pr_url"]), ("ok", "tests_passed", "https://github.com/o/r/pull/9"))
         self.assertEqual(self._pushed("processa/a.py"), "one 2")
@@ -242,10 +243,24 @@ class TestSlowCommands(SessionCase):
 
     def test_finalize_says_the_tests_failed_when_the_pull_request_opened_with_failing_tests(self):
         session, _ = self._edited()
-        opened = {"pr_url": "https://github.com/o/r/pull/9", "tests_passed": False, "failing_tests": ["a > b"]}
+        opened = {"pr_url": "https://github.com/o/r/pull/9", "tests_passed": False, "test_outcome": "failed", "failing_tests": ["a > b"]}
         with patch.object(srv, "_tool_open_pull_request", return_value=opened):
             _status, result = session.execute(self._command(2, "finalize", "open_pull_request", args={"summary": "Did it."}))
         self.assertEqual((result["pr_url"], result["tests_passed"], result["failing_tests"]), (opened["pr_url"], False, ["a > b"]))
+        self.assertEqual((result["status"], result["test_outcome"]), ("tests_failed", "failed"))
+
+    def test_finalize_says_the_tests_did_not_run_when_the_pull_request_opened_with_no_test_file(self):
+        session, _ = self._edited()
+        opened = {"pr_url": "https://github.com/o/r/pull/9", "tests_passed": None, "test_outcome": "not_run", "failing_tests": []}
+        with patch.object(srv, "_tool_open_pull_request", return_value=opened):
+            _status, result = session.execute(self._command(2, "finalize", "open_pull_request", args={"summary": "Did it."}))
+        self.assertEqual((result["status"], result["test_outcome"]), ("tests_not_run", "not_run"))
+
+    def test_a_run_with_no_matching_test_file_says_tests_not_run(self):
+        session, _ = self._edited()
+        with patch.object(srv, "_tests_for_tree", return_value=(None, "no tests ran", "", [])):
+            _status, result = session.execute(self._command(2, "run_tests", "run_tests", args={}))
+        self.assertEqual((result["status"], result["test_outcome"]), ("tests_not_run", "not_run"))
 
     def test_finalize_leaves_one_commit_named_like_the_pull_request_title(self):
         session, _ = self._edited()

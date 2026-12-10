@@ -348,13 +348,22 @@ class TestOpenPullRequestTool(unittest.TestCase):
             result = srv._tool_open_pull_request("processa", {"summary": "did stuff"}, self.run_ctx)
         mock_run_tests.assert_called_once_with("processa", "staging")
         self.assertEqual(
-            result, {"pr_url": "https://github.com/x/y/pull/1", "tests_passed": True, "failing_tests": []}
+            result,
+            {"pr_url": "https://github.com/x/y/pull/1", "tests_passed": True, "test_outcome": "passed", "failing_tests": []},
         )
         args, kwargs = mock_open_pr.call_args
         self.assertEqual(args[0], "processa")
         self.assertEqual(args[1], "staging")
         self.assertIs(kwargs["tests_passed"], True)
         self.assertEqual(kwargs["stderr_tail"], "err")
+
+    def test_a_pr_with_no_test_run_reports_tests_not_run_not_passed(self):
+        with patch.object(srv, "_collect_changed_files", return_value={"a.py": "content"}), patch.object(
+            srv, "_tests_for_tree", return_value=(None, "No test file matches the changed files, so no tests ran.", "", [])
+        ), patch.object(srv, "_open_pr", return_value=("https://github.com/x/y/pull/1", None)):
+            result = srv._tool_open_pull_request("processa", {"summary": "did stuff"}, self.run_ctx)
+        self.assertEqual((result["tests_passed"], result["test_outcome"]), (None, "not_run"))
+        self.assertEqual(srv._tests_status(result["tests_passed"]), "tests_not_run")
 
     def test_pr_error_surfaces_with_test_status_attached(self):
         with patch.object(srv, "_collect_changed_files", return_value={"a.py": "content"}), patch.object(
@@ -364,7 +373,7 @@ class TestOpenPullRequestTool(unittest.TestCase):
         self.assertEqual(
             result,
             {
-                "error": "GitHub API error (500)", "tests_passed": False,
+                "error": "GitHub API error (500)", "tests_passed": False, "test_outcome": "failed",
                 "failing_tests": ["test_thing (module.TestCase)"],
             },
         )
@@ -416,7 +425,7 @@ class TestScopedTests(unittest.TestCase):
         ), patch.object(srv, "_run") as run:
             passed, stdout, _stderr, failing = srv._run_tests("processa", "staging")
         run.assert_not_called()
-        self.assertTrue(passed)
+        self.assertIsNone(passed)
         self.assertIn("no tests ran", stdout)
         self.assertEqual(failing, [])
 
@@ -1251,11 +1260,23 @@ class TestPrTestingSection(unittest.TestCase):
 
     def test_no_tests_ran_is_not_reported_as_passed(self):
         pr = self._open(
-            tests_passed=True, failing_tests=[],
+            tests_passed=None, failing_tests=[],
             stdout="No test file matches the changed files, so no tests ran.",
         )
-        self.assertIn("No tests ran", pr["body"])
-        self.assertNotIn("Tests passed.", pr["body"])
+        self.assertIn("Tests: none ran for the changed files", pr["body"])
+        self.assertNotIn("Tests passed", pr["body"])
+        self.assertNotIn("Tests failed", pr["body"])
+
+    def test_a_tool_run_tests_with_no_matching_test_file_says_not_run(self):
+        with patch.object(srv, "_tests_for_tree", return_value=(None, "no tests ran", "", [])):
+            result = srv._tool_run_tests("processa", {}, "staging")
+        self.assertEqual((result["passed"], result["test_outcome"]), (None, "not_run"))
+
+    def test_the_test_status_tells_passed_failed_and_not_run_apart(self):
+        self.assertEqual(
+            [srv._tests_status(v) for v in (True, False, None)], ["tests_passed", "tests_failed", "tests_not_run"],
+        )
+        self.assertEqual([srv._test_outcome(v) for v in (True, False, None)], ["passed", "failed", "not_run"])
 
     def test_open_pull_request_passes_failing_tests_and_stdout_to_open_pr(self):
         run_ctx = {
@@ -1813,7 +1834,7 @@ class TestRunTestsRunsTheNodeTests(unittest.TestCase):
     def test_nothing_to_run_still_says_no_tests_ran(self):
         (passed, stdout, _err, _failing), run = self._run_tests([], [])
         run.assert_not_called()
-        self.assertTrue(passed)
+        self.assertIsNone(passed)
         self.assertIn("no tests ran", stdout)
 
 
@@ -2277,6 +2298,11 @@ class TestOpenPullRequestStatusFollowsTheTests(unittest.TestCase):
     def test_a_pr_with_passing_tests_reports_tests_passed(self):
         body = self._callback_body({"pr_url": "https://github.com/ONE-F-M/processa/pull/9", "tests_passed": True})
         self.assertEqual(body["status"], "tests_passed")
+
+    def test_a_pr_with_no_test_run_reports_tests_not_run(self):
+        body = self._callback_body({"pr_url": "https://github.com/ONE-F-M/processa/pull/9", "tests_passed": None})
+        self.assertEqual((body["status"], body["test_outcome"]), ("tests_not_run", "not_run"))
+        self.assertIsNone(body["tests_passed"])
 
     def test_no_pr_reports_tests_failed(self):
         body = self._callback_body({"error": "push refused", "tests_passed": True})
