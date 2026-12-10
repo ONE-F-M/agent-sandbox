@@ -1233,14 +1233,18 @@ class TestSpecs(TestingAgentCase):
         self.assertEqual(result["step"], "no_specs")
         self.assertEqual(self.argv("npx"), [])
 
-    def test_a_spec_may_not_set_its_own_time_limit_above_90_seconds(self):
+    def test_a_spec_that_sets_its_own_time_limit_above_90_seconds_is_written_with_90(self):
         for text in ("test.setTimeout(240000);", "test.setTimeout(240_000)", "test.setTimeout(4 * 60000)", "test.setTimeout( 91000 )"):
             result = self.write(content=f"test('x', async () => {{ {text} }});\n")
-            self.assertIn("error", result, text)
-            self.assertIn("90000 ms", result["error"])
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "ac1.spec.js")))
+            self.assertEqual(result["written"], "run-1/ac1.spec.js", text)
+            self.assertIn("90000 ms", result["note"])
+            written = open(os.path.join(self.run_dir, "ac1.spec.js")).read()
+            self.assertIn("setTimeout(90000)", written, text)
+            self.assertNotIn("240", written, text)
         for text in ("test.setTimeout(90000);", "test.setTimeout(60_000)", "page.setDefaultTimeout(240000)", "test.setTimeout(1.5 * 60)"):
-            self.assertIn("written", self.write(content=f"test('x', async () => {{ {text} }});\n"), text)
+            result = self.write(content=f"test('x', async () => {{ {text} }});\n")
+            self.assertNotIn("note", result, text)
+            self.assertIn(text, open(os.path.join(self.run_dir, "ac1.spec.js")).read())
 
     def test_the_same_specs_are_not_run_again_on_the_head_after_they_failed_and_a_changed_spec_is(self):
         self.write("ac1.spec.js")

@@ -1411,16 +1411,24 @@ def write_spec(target_app, args):
         return {"error": f"file {name!r} must be a plain file name ending in .spec.js, .spec.mjs or .spec.ts."}
     if not isinstance(content, str) or not content.strip() or len(content.encode()) > SPEC_MAX_BYTES:
         return {"error": f"content must be non-empty text of at most {SPEC_MAX_BYTES} bytes."}
-    for found in _SET_TIMEOUT.finditer(content):
+    clamped = []
+
+    def clamp(found):
         ms = int(found.group(1).replace("_", "")) * (int(found.group(2).replace("_", "")) if found.group(2) else 1)
-        if ms > SPEC_TEST_TIMEOUT_MAX_MS:
-            return {"error": f"test.setTimeout({ms}) is longer than the {SPEC_TEST_TIMEOUT_MAX_MS} ms a spec may take. Shorten it, "
-                             "or split the spec: a test that needs longer is waiting for something that is not coming."}
+        if ms <= SPEC_TEST_TIMEOUT_MAX_MS:
+            return found.group(0)
+        clamped.append(ms)
+        return f".setTimeout({SPEC_TEST_TIMEOUT_MAX_MS})"
+
+    # The spec is written either way. Refusing it made the agent give up (it kept sending 240000 and ended with no spec at all).
+    content = _SET_TIMEOUT.sub(clamp, content)
     run_dir = _spec_run_dir(run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, name), "w") as fh:
         fh.write(content)
-    return {"written": f"{run_id}/{name}", "bytes": len(content.encode())}
+    return {"written": f"{run_id}/{name}", "bytes": len(content.encode()),
+            **({"note": f"test.setTimeout({clamped[0]}) was cut to {SPEC_TEST_TIMEOUT_MAX_MS} ms: a spec may take no longer than that. "
+                        "Keep the waits in it short."} if clamped else {})}
 
 
 def _load_prepared(run_id):
