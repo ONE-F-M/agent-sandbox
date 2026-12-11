@@ -142,6 +142,9 @@ RUN mkdir -p -m 755 /etc/apt/keyrings && \
     chmod -R a+rX /opt/pw-browsers && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# run_tests lints the changed Python files with the repo's own ruff config; the version matches the repos' pre-commit pin.
+RUN python3.11 -m pip install --no-cache-dir ruff==0.14.10
+
 USER frappe
 # Desk bundles (AC2). The ARG is declared in the same stage, right above the RUN
 # that uses it, so it is in scope here without any shell state from an earlier layer.
