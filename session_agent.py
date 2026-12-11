@@ -246,7 +246,7 @@ class Session:
         with timings.span("tests"):
             passed, stdout, stderr, failing = srv._tests_for_tree(self.target_app, self.git_branch)
         return "ok", {
-            "status": "tests_passed" if passed else "tests_failed",
+            "status": srv._tests_status(passed), "test_outcome": srv._test_outcome(passed),
             "stdout_tail": stdout, "stderr_tail": stderr, "failing_tests": failing,
             "commit": srv._head_commit(self.target_app),
         }
@@ -306,7 +306,7 @@ class Session:
         }
         with timings.span("pr"):
             result = srv._tool_open_pull_request(self.target_app, payload.get("args") or {}, run_ctx)
-        body = {"status": "tests_passed" if result.get("pr_url") else "tests_failed"}
+        body = {"status": srv._tests_status(result["tests_passed"]) if result.get("pr_url") else "tests_failed"}
         if result.get("pr_url"):
             body["pr_url"] = result["pr_url"]
         if result.get("error"):
@@ -316,6 +316,7 @@ class Session:
         # status says whether the PR opened; this says whether the tests passed, as the PR body does.
         if "tests_passed" in result:
             body["tests_passed"] = result["tests_passed"]
+            body["test_outcome"] = srv._test_outcome(result["tests_passed"])
         return "ok", body
 
     def _close(self, command, timings):

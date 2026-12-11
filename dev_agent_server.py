@@ -2664,7 +2664,17 @@ def _extract_failing_tests(*texts, limit=50):
     return names
 
 
+def _test_outcome(passed):
+    return "not_run" if passed is None else "passed" if passed else "failed"
+
+
+def _tests_status(passed):
+    """The callback status for a test result: passed is True, False, or None when no test ran."""
+    return "tests_not_run" if passed is None else "tests_passed" if passed else "tests_failed"
+
+
 def _run_tests(target_app, base_branch=None):
+    """(passed, stdout, stderr, failing_tests); passed is None when no test file matches the changed files."""
     # mobile_app_ionic isn't a Frappe app — no bench run-tests target exists
     # for it at all. Scope deliberately kept to build+unit-tests only:
     # yarn build (catches TS/template errors, matches CI) + vitest unit
@@ -2706,7 +2716,7 @@ def _run_tests(target_app, base_branch=None):
     modules = _test_modules_for(app_dir, changed)
     node_tests = _node_tests_for(app_dir, changed)
     if not modules and not node_tests:
-        return True, "No test file matches the changed files, so no tests ran.", "", []
+        return None, "No test file matches the changed files, so no tests ran.", "", []
     header = "Test modules run: " + ", ".join([*modules[:_MAX_TEST_MODULES], *node_tests[:_MAX_TEST_MODULES]]) + "\n"
     passed, out, err = True, "", ""
     for module in modules[:_MAX_TEST_MODULES]:
@@ -3326,8 +3336,8 @@ def _open_pr(
     title = _pr_title(title, pr_type, work_item_id, work_item_description)
     file_list = "\n".join(f"- `{path}`" + (" (deleted)" if files[path] is None else "") for path in sorted(files))
     modules_line = next((line.strip() for line in (stdout or "").splitlines() if line.startswith("Test modules run:")), "")
-    if tests_passed and "no tests ran" in (stdout or ""):
-        testing_section = "No tests ran: no test file matches the changed files, so this change is not covered by a test run."
+    if tests_passed is None:
+        testing_section = "Tests: none ran for the changed files"
     elif tests_passed:
         testing_section = "Tests passed." + (f"\n\n{modules_line}" if modules_line else "")
     else:
@@ -3693,7 +3703,7 @@ def _line_count(app_dir, rel_path):
 def _tool_run_tests(target_app, args, base_branch=None):
     passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, base_branch)
     return {
-        "passed": passed, "stdout_tail": stdout[-2000:], "stderr_tail": stderr[-2000:],
+        "passed": passed, "test_outcome": _test_outcome(passed), "stdout_tail": stdout[-2000:], "stderr_tail": stderr[-2000:],
         "failing_tests": failing_tests, "lint": _lint_for_tree(target_app, base_branch),
     }
 
@@ -3732,8 +3742,8 @@ def _tool_open_pull_request(target_app, args, run_ctx):
         lint=_lint_for_tree(target_app, run_ctx["git_branch"]),
     )
     if pr_url:
-        return {"pr_url": pr_url, "tests_passed": passed, "failing_tests": failing_tests}
-    return {"error": pr_error, "tests_passed": passed, "failing_tests": failing_tests}
+        return {"pr_url": pr_url, "tests_passed": passed, "test_outcome": _test_outcome(passed), "failing_tests": failing_tests}
+    return {"error": pr_error, "tests_passed": passed, "test_outcome": _test_outcome(passed), "failing_tests": failing_tests}
 
 
 def _dispatch_tool(app_dir, target_app, name, args, run_ctx):
@@ -3885,7 +3895,7 @@ def run_single_action_job(payload):
             passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, git_branch)
         body = {
             "correlation_id": correlation_id,
-            "status": "tests_passed" if passed else "tests_failed",
+            "status": _tests_status(passed), "test_outcome": _test_outcome(passed),
             "stdout_tail": stdout,
             "stderr_tail": stderr,
             "failing_tests": failing_tests,
@@ -3903,7 +3913,7 @@ def run_single_action_job(payload):
         _set_status(correlation_id, state="opening_pr")
         with timings.span("pr"):
             result = _tool_open_pull_request(target_app, args, run_ctx)
-        status = "tests_passed" if result.get("pr_url") and result.get("tests_passed") else "tests_failed"
+        status = _tests_status(result["tests_passed"]) if result.get("pr_url") else "tests_failed"
         body = {"correlation_id": correlation_id, "status": status}
         if result.get("pr_url"):
             body["pr_url"] = result["pr_url"]
@@ -3913,6 +3923,7 @@ def run_single_action_job(payload):
             body["failing_tests"] = result["failing_tests"]
         if "tests_passed" in result:
             body["tests_passed"] = result["tests_passed"]
+            body["test_outcome"] = _test_outcome(result["tests_passed"])
     else:
         # _validate_payload already restricts action to _SLOW_ACTIONS for
         # /run — reaching this means that set and this branch drifted apart.
@@ -4142,10 +4153,11 @@ def run_job(payload):
     _set_status(correlation_id, state="running_tests")
     passed, stdout, stderr, failing_tests = _tests_for_tree(target_app, git_branch)
 
-    status = "tests_passed" if passed else "tests_failed"
+    status = _tests_status(passed)
     body = {
         "correlation_id": correlation_id,
         "status": status,
+        "test_outcome": _test_outcome(passed),
         "stdout_tail": stdout,
         "stderr_tail": stderr,
         "failing_tests": failing_tests,
