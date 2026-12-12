@@ -2245,6 +2245,107 @@ class TestUploadFailedTry(unittest.TestCase):
         self.assertEqual(answer["deleted"], 3)
 
 
+def _attachments(**paths):
+    return [{"name": name, "path": path} for name, path in paths.items()]
+
+
+class TestFailureEvidence(unittest.TestCase):
+    def test_a_failed_spec_keeps_the_screenshot_the_trace_and_the_step_that_failed(self):
+        run = {"error": {"message": "boom"}, "attachments": _attachments(video="/o/v.webm", screenshot="/o/s.png", trace="/o/t.zip"),
+               "steps": [{"title": "Check the form", "error": {"message": "x"}, "steps": [{"title": "expect.toHaveText", "error": {"message": "x"}}]}]}
+        report = {"suites": [{"file": "ac.spec.js", "specs": [{"title": "AC1: x", "tests": [{"status": "unexpected", "results": [run, run]}]}]}]}
+        (entry,) = srv._parse_report(report)
+        self.assertEqual((entry["screenshot"], entry["trace"], entry["failing_step"]), ("/o/s.png", "/o/t.zip", "expect.toHaveText"))
+
+    def test_without_steps_the_step_is_the_file_and_line_of_the_error(self):
+        run = {"error": {"message": "boom"}, "errorLocation": {"file": "/run/ac.spec.js", "line": 12}, "attachments": _attachments(screenshot="/o/s.png")}
+        report = {"suites": [{"specs": [{"title": "AC1: x", "tests": [{"status": "unexpected", "results": [run]}]}]}]}
+        (entry,) = srv._parse_report(report)
+        self.assertEqual(entry["failing_step"], "ac.spec.js:12")
+        self.assertNotIn("trace", entry)
+
+    def test_a_spec_that_passed_or_was_flaky_keeps_no_screenshot_or_trace(self):
+        failed = {"error": {"message": "boom"}, "attachments": _attachments(video="/o/f.webm", screenshot="/o/s.png", trace="/o/t.zip")}
+        passed = {"attachments": _attachments(video="/o/p.webm")}
+        for status, runs in (("expected", [passed]), ("flaky", [failed, passed])):
+            report = {"suites": [{"specs": [{"title": "AC1: x", "tests": [{"status": status, "results": runs}]}]}]}
+            (entry,) = srv._parse_report(report)
+            for key in ("screenshot", "trace", "failing_step"):
+                self.assertNotIn(key, entry, status)
+
+
+class TestUploadFailureEvidence(unittest.TestCase):
+    def setUp(self):
+        self.specs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.specs, ignore_errors=True)
+        self.run_dir = os.path.join(self.specs, "run1")
+        self.out = os.path.join(self.run_dir, "out-head")
+        os.makedirs(self.out)
+        self.files = {name: os.path.join(self.out, name) for name in ("ok.webm", "bad.webm", "bad.png", "bad.zip", "bad-m.png")}
+        for path in self.files.values():
+            with open(path, "wb") as fh:
+                fh.write(b"x")
+        self.results = [
+            {"criterion": "AC1", "status": "passed", "viewport": "desktop", "video": self.files["ok.webm"]},
+            {"criterion": "AC2", "status": "failed", "viewport": "desktop", "video": self.files["bad.webm"],
+             "screenshot": self.files["bad.png"], "trace": self.files["bad.zip"], "failing_step": "expect.toHaveText"},
+        ]
+        self.save()
+
+    def save(self):
+        with open(os.path.join(self.run_dir, "results-head.json"), "w") as fh:
+            json.dump(self.results, fh)
+
+    def upload(self, refuse=()):
+        sent = []
+
+        def fake_http(method, url, token, data=None, headers=None, timeout=300):
+            if method == "GET":
+                return 200, {"id": 7}
+            name = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["name"][0]
+            sent.append(name)
+            if name.endswith(tuple(refuse)):
+                return 500, {"message": "no"}
+            return 201, {"url": f"https://github.com/user-attachments/assets/{name}"}
+
+        args = {"run_id": "run1", "repository": "ONE-F-M/x", "pr_number": 5, "token": "ghs_abc"}
+        with patch.object(srv, "SPECS_DIR", self.specs), patch.object(srv, "_http", side_effect=fake_http):
+            return srv.upload_videos("x", args), sent
+
+    def test_a_failed_criterion_uploads_its_screenshot_and_trace_with_its_video(self):
+        answer, sent = self.upload()
+        self.assertEqual(sorted(sent), ["AC1.webm", "AC2-failure.png", "AC2-trace.zip", "AC2.webm"])
+        kinds = {(u["criterion"], u.get("kind", "video")) for u in answer["uploads"]}
+        self.assertEqual(kinds, {("AC1", "video"), ("AC2", "video"), ("AC2", "screenshot"), ("AC2", "trace")})
+        self.assertNotIn("not_uploaded", answer)
+        self.assertEqual(answer["deleted"], 5)
+
+    def test_a_run_where_every_spec_passed_uploads_no_screenshot_or_trace(self):
+        self.results = self.results[:1]
+        self.save()
+        _answer, sent = self.upload()
+        self.assertEqual(sent, ["AC1.webm"])
+
+    def test_a_screenshot_that_does_not_upload_is_reported_and_the_videos_still_go(self):
+        answer, _sent = self.upload(refuse=(".png",))
+        self.assertEqual(answer["status"], "videos_uploaded")
+        self.assertEqual([(m["criterion"], m["kind"]) for m in answer["not_uploaded"]], [("AC2", "screenshot")])
+        self.assertEqual(sorted(u["criterion"] for u in answer["uploads"] if "kind" not in u), ["AC1", "AC2"])
+        self.assertIn("trace", {u.get("kind") for u in answer["uploads"]})
+
+    def test_a_spec_that_failed_only_at_phone_size_gives_the_phone_size_screenshot(self):
+        self.results[1]["viewport"] = "mobile"
+        self.results[1]["screenshot"] = self.files["bad-m.png"]
+        self.results.insert(1, {"criterion": "AC2", "status": "passed", "viewport": "desktop", "video": self.files["bad.webm"]})
+        self.save()
+        self.assertEqual(srv._failure_evidence(self.run_dir)["AC2"]["screenshot"], self.files["bad-m.png"])
+
+    def test_a_file_that_is_missing_or_empty_is_left_out(self):
+        os.remove(self.files["bad.png"])
+        open(self.files["bad.zip"], "wb").close()
+        self.assertEqual(srv._failure_evidence(self.run_dir), {})
+
+
 _TEMPLATE = "## Describe your changes\n\n<!-- say what -->\n\n## Checklist\n\n- [ ] Tests added\n"
 _SANDBOX_ARGS = "Sandbox arguments - pass these EXACT values on every sandbox tool call: target_app: x"
 

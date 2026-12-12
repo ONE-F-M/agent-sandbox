@@ -1269,7 +1269,7 @@ module.exports = defineConfig({
   testDir: __dirname, outputDir: out + '/artifacts', reporter: [['json', { outputFile: out + '/report.json' }]],
   workers: 1, retries: 1, timeout: 60000,
   globalTimeout: 900000,  // 15 minutes for the whole run: what is not done by then is reported, not waited for
-  use: { baseURL: process.env.SPEC_BASE_URL, locale: 'en-US', trace: 'off', launchOptions: { args: ['--no-sandbox', '--disable-dev-shm-usage'] } },
+  use: { baseURL: process.env.SPEC_BASE_URL, locale: 'en-US', trace: 'retain-on-failure', screenshot: 'only-on-failure', launchOptions: { args: ['--no-sandbox', '--disable-dev-shm-usage'] } },
   projects: [
     { name: 'desktop', use: { viewport: { width: 1280, height: 720 }, video: { mode: 'on', size: { width: 1280, height: 720 } } } },
     { name: 'mobile', grep: /@ui/, use: { viewport: { width: 390, height: 844 }, video: { mode: 'on', size: { width: 390, height: 844 } } } },
@@ -1515,6 +1515,26 @@ def _with_browser_notes(message, notes):
     return message[:_FAILING_ASSERTION_MAX - len(notes) - 1] + "\n" + notes
 
 
+def _attachment_path(run, name):
+    """The path of the named attachment (video, screenshot, trace) of one try, or None."""
+    return next((a.get("path") for a in run.get("attachments", []) if a.get("name") == name), None)
+
+
+def _failing_step(run):
+    """The title of the innermost step that failed in a try, else the file:line of its error, else None."""
+    def innermost(steps):
+        for step in steps:
+            if step.get("error"):
+                return innermost(step.get("steps") or []) or step.get("title")
+        return None
+
+    found = innermost(run.get("steps") or [])
+    where = run.get("errorLocation") or {}
+    if not found and where.get("line"):
+        found = f"{os.path.basename(where.get('file') or '')}:{where['line']}"
+    return found
+
+
 def _parse_report(report):
     """One entry per spec and viewport: file, criterion id, status, failing assertion, duration and video path. A spec skipped
     for missing data is Could not test with the reason it gave."""
@@ -1534,6 +1554,11 @@ def _parse_report(report):
                 notes = _browser_notes(os.path.dirname(bad_video)) if bad_video else ""
                 status = _TEST_STATUS.get(test.get("status"), "failed")
                 missing = _environment_reason(test) if status == "skipped" else None
+                failure = {}
+                if status == "failed":
+                    kept = (("screenshot", _attachment_path(last_bad, "screenshot")), ("trace", _attachment_path(last_bad, "trace")),
+                            ("failing_step", _failing_step(last_bad)))
+                    failure = {key: value for key, value in kept if value}
                 results.append({
                     "file": spec.get("file") or file, "criterion": _criterion(spec.get("title"), spec.get("file") or file),
                     "title": spec.get("title"), "viewport": "mobile" if test.get("projectName") == "mobile" else "desktop",
@@ -1541,6 +1566,7 @@ def _parse_report(report):
                     "failing_assertion": _with_browser_notes(failing, notes) if failing else None,
                     "duration_ms": int(sum(r.get("duration", 0) for r in runs)), "video": video,
                     **({"failed_video": bad_video} if status == "flaky" and bad_video else {}),
+                    **failure,
                     **({"reason": missing} if missing else {}),
                 })
         for child in suite.get("suites", []):
@@ -2085,12 +2111,32 @@ def _api_only_criteria_in_results(run_dir):
     return sorted(set(every) - set(_videos_by_criterion(run_dir) or {}))
 
 
+def _failure_evidence(run_dir):
+    """criterion -> {"screenshot": path, "trace": path} of the first failed spec (desktop before mobile) that kept them, so a
+    spec that failed only at phone size gives the phone-size screenshot. A file that is missing or empty is left out."""
+    try:
+        with open(os.path.join(run_dir, "results-head.json")) as fh:
+            results = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    chosen = {}
+    for entry in sorted(results, key=lambda r: r.get("viewport") != "desktop"):
+        key = entry.get("criterion") or entry.get("file")
+        if entry.get("status") != "failed" or not key or key in chosen:
+            continue
+        files = {kind: entry[kind] for kind in ("screenshot", "trace")
+                 if entry.get(kind) and os.path.isfile(entry[kind]) and os.path.getsize(entry[kind]) > 0}
+        if files:
+            chosen[key] = files
+    return chosen
+
+
 def _delete_videos(run_dir):
     removed = 0
     for folder in (d for d in os.listdir(run_dir) if d.startswith("out-")):
         for root, _dirs, files in os.walk(os.path.join(run_dir, folder)):
             for name in files:
-                if name.endswith(".webm"):
+                if name.endswith((".webm", ".png", ".zip")):
                     with contextlib.suppress(OSError):
                         os.remove(os.path.join(root, name))
                         removed += 1
@@ -2105,10 +2151,16 @@ def _comment_with_gh(repo, pr_number, body, videos, token):
     return _exec(args, env={**os.environ, "GH_TOKEN": token}, timeout=900)
 
 
+# What upload_videos sends, by kind: (name suffix, extension, content type). "" is a criterion's video, "failed" the failed try's
+# video of a flaky one, "screenshot" and "trace" the evidence of a failed one.
+_UPLOAD_KINDS = {"": ("", ".webm", "video/webm"), "failed": ("-failed-try", ".webm", "video/webm"),
+                 "screenshot": ("-failure", ".png", "image/png"), "trace": ("-trace", ".zip", "application/zip")}
+
+
 def upload_videos(target_app, args):
-    """Upload one video per criterion to the PR's repository, plus the failed try's video of a flaky one (attempt "failed"), and
-    return the user-attachments URLs. Deletes the local videos only when every upload worked; a failed upload is reported for its
-    criterion and never counted as a success."""
+    """Upload one video per criterion to the PR's repository, the failed try's video of a flaky one (attempt "failed") and the
+    screenshot and trace of a failed one (kind), and return the user-attachments URLs. A screenshot or trace that did not upload is
+    listed in not_uploaded and does not fail the call. Deletes the local files only when every video upload worked."""
     run_id, repo, number, token = args.get("run_id"), args.get("repository"), args.get("pr_number"), args.get("token")
     error = _check_run_id(run_id) or _check_pr_number(number) or _check_app(target_app)
     if not error and (not isinstance(repo, str) or not _REPO.match(repo) or repo.split("/")[0] != UPLOAD_ORG):
@@ -2119,34 +2171,42 @@ def upload_videos(target_app, args):
         return _failed("validate", error)
     run_dir = _spec_run_dir(run_id)
     videos = _videos_by_criterion(run_dir) if os.path.isdir(run_dir) else None
-    if videos == {} and _videos_by_criterion(run_dir, with_api_only=True):
+    evidence = _failure_evidence(run_dir) if os.path.isdir(run_dir) else {}
+    if videos == {} and not evidence and _videos_by_criterion(run_dir, with_api_only=True):
         # Every criterion that left a video was checked through the API: there is nothing worth filming, and that is not an error.
         checks = _checks(run_dir, {})  # before the videos go: it reads their results
         return {"status": "videos_uploaded", "run_id": run_id, "path": "none", "uploads": [], "deleted": _delete_videos(run_dir),
                 "checks": checks, "note": "every criterion was checked through the API, so no video was sent"}
-    if not videos:
+    if not videos and not evidence:
         return _failed("no_videos", "there are no videos for this run: call run_specs first, and check the specs recorded video")
+    videos = videos or {}
     checks = _checks(run_dir, videos)  # read before the videos (and their assertions.json) are deleted
     failed_tries = _failed_try_videos(run_dir)
     to_send = [(criterion, path, "") for criterion, path in videos.items()] + [(criterion, path, "failed") for criterion, path in failed_tries.items()]
-    body =args.get("comment_body") if isinstance(args.get("comment_body"), str) and args.get("comment_body").strip() else _DEFAULT_COMMENT
+    video_count = len(to_send)
+    to_send += [(criterion, path, kind) for criterion, files in evidence.items() for kind, path in files.items()]
+    body = args.get("comment_body") if isinstance(args.get("comment_body"), str) and args.get("comment_body").strip() else _DEFAULT_COMMENT
 
     status, repository = _http("GET", f"{GITHUB_API}/repos/{repo}", token, timeout=60)
     unreadable = None
     if status == 200 and repository.get("id"):
-        uploads, errors, refused = [], [], False
-        for criterion, path, attempt in to_send:
+        uploads, errors, not_uploaded, refused = [], [], [], False
+        for criterion, path, kind in to_send:
+            suffix, extension, content_type = _UPLOAD_KINDS[kind]
+            what = "video" if extension == ".webm" else kind
+            problems = errors if extension == ".webm" else not_uploaded  # a missing screenshot or trace never fails the upload
             size = os.path.getsize(path)
             if size > VIDEO_MAX_BYTES:
-                errors.append({"criterion": criterion, "error": f"video is {size // (1024 * 1024)} MB, over the 100 MB limit"})
+                problems.append({"criterion": criterion, "kind": kind, "error": f"{what} is {size // (1024 * 1024)} MB, over the 100 MB limit"})
                 continue
-            query = urllib.parse.urlencode({"name": re.sub(r"[^A-Za-z0-9_.-]", "-", str(criterion)) + ("-failed-try" if attempt else "") + ".webm", "content_type": "video/webm",
+            query = urllib.parse.urlencode({"name": re.sub(r"[^A-Za-z0-9_.-]", "-", str(criterion)) + suffix + extension, "content_type": content_type,
                                             "repository_id": repository["id"]})
             with open(path, "rb") as fh:
                 code, answer = _http("POST", f"{UPLOAD_HOST}/user-attachments/assets?{query}", token, data=fh,
                                      headers={"Content-Type": "application/octet-stream", "Content-Length": str(size)})
             if code in (200, 201) and _asset_url(answer):
-                uploads.append({"criterion": criterion, "url": _asset_url(answer), **({"attempt": attempt} if attempt else {"check": checks[criterion]})})
+                tag = {"": {"check": checks.get(criterion)}, "failed": {"attempt": "failed"}}.get(kind, {"kind": kind})
+                uploads.append({"criterion": criterion, "url": _asset_url(answer), **tag})
             elif code in _REFUSED:
                 refused = True
                 break
@@ -2154,11 +2214,12 @@ def upload_videos(target_app, args):
                 unreadable = sorted(answer)
                 break
             else:
-                errors.append({"criterion": criterion, "error": f"upload failed ({code}): {str(answer.get('message'))[:200]}".replace(token, "***")})
+                problems.append({"criterion": criterion, "kind": kind, "error": f"upload failed ({code}): {str(answer.get('message'))[:200]}".replace(token, "***")})
         if not (refused or unreadable):
+            missed = {"not_uploaded": not_uploaded} if not_uploaded else {}
             if errors:
-                return _failed("upload", f"{len(errors)} of {len(to_send)} videos did not upload", uploads=uploads, errors=errors, path="upload_endpoint")
-            return {"status": "videos_uploaded", "run_id": run_id, "path": "upload_endpoint", "uploads": uploads, "checks": checks, "deleted": _delete_videos(run_dir)}
+                return _failed("upload", f"{len(errors)} of {video_count} videos did not upload", uploads=uploads, errors=errors, path="upload_endpoint", **missed)
+            return {"status": "videos_uploaded", "run_id": run_id, "path": "upload_endpoint", "uploads": uploads, "checks": checks, "deleted": _delete_videos(run_dir), **missed}
     elif status not in _REFUSED:
         return _failed("repository", f"could not look up {repo} on GitHub ({status})", detail=str(repository.get("message"))[:200].replace(token, "***"))
 

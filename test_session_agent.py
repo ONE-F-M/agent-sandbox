@@ -1299,9 +1299,11 @@ class TestSpecs(TestingAgentCase):
         self.assertEqual(by[("ac1.spec.js", "mobile")]["criterion"], "AC1")
         self.assertEqual(result["summary"], {"passed": 2, "failed": 1})
         config = open(os.path.join(self.run_dir, "playwright.config.js")).read()
-        for needle in ("width: 1280, height: 720", "width: 390, height: 844", "grep: /@ui/", "retries: 1", "mode: 'on'", "trace: 'off'"):
+        for needle in ("width: 1280, height: 720", "width: 390, height: 844", "grep: /@ui/", "retries: 1", "mode: 'on'",
+                       "trace: 'retain-on-failure'", "screenshot: 'only-on-failure'"):
             self.assertIn(needle, config)
         self.assertNotIn("trace: 'on'", config)
+        self.assertNotIn("trace: 'off'", config)
 
     def test_the_helpers_wait_for_the_first_paint_after_opening_a_form_or_a_list(self):
         helpers = srv._FRAPPE_HELPERS
