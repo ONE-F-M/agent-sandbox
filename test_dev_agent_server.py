@@ -11,11 +11,13 @@ tree, which is what run_local_sandbox.sh's live Docker run is for.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
 import time
 import unittest
+import urllib.parse
 from unittest.mock import patch
 
 import dev_agent_server as srv
@@ -2157,6 +2159,90 @@ class TestParseReport(unittest.TestCase):
         (entry,) = srv._parse_report(_report(("AC1: x", "expected", skip)))
         self.assertEqual(entry["status"], "passed")
         self.assertNotIn("reason", entry)
+
+
+class TestFlakyTry(unittest.TestCase):
+    def test_a_flaky_spec_keeps_the_video_of_the_try_that_failed(self):
+        failed = {"error": {"message": "boom"}, "attachments": [{"name": "video", "path": "/nowhere/failed.webm"}]}
+        passed = {"attachments": [{"name": "video", "path": "/nowhere/passed.webm"}]}
+        report = {"suites": [{"file": "ac.spec.js", "specs": [{"title": "AC1: x", "tests": [{"status": "flaky", "results": [failed, passed]}]}]}]}
+        (entry,) = srv._parse_report(report)
+        self.assertEqual(entry["status"], "flaky")
+        self.assertEqual(entry["video"], "/nowhere/passed.webm")
+        self.assertEqual(entry["failed_video"], "/nowhere/failed.webm")
+
+    def test_a_spec_that_passed_first_time_has_no_failed_video(self):
+        passed = {"attachments": [{"name": "video", "path": "/nowhere/passed.webm"}]}
+        (entry,) = srv._parse_report(_report(("AC1: x", "expected", {"results": [passed]})))
+        self.assertEqual(entry["status"], "passed")
+        self.assertNotIn("failed_video", entry)
+
+    def test_a_flaky_changed_behavior_spec_is_not_run_on_the_base(self):
+        run_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, run_dir, ignore_errors=True)
+        head = [{"title": f"AC{n} @changed-behavior", "file": f"ac{n}.spec.js", "status": status}
+                for n, status in ((1, "passed"), (2, "flaky"))]
+        with open(os.path.join(run_dir, "results-head.json"), "w") as fh:
+            json.dump(head, fh)
+        self.assertEqual(srv._specs_worth_running_on_base(run_dir), (["ac1.spec.js"], ["ac2.spec.js"]))
+
+
+class TestUploadFailedTry(unittest.TestCase):
+    def setUp(self):
+        self.specs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.specs, ignore_errors=True)
+        self.run_dir = os.path.join(self.specs, "run1")
+        out = os.path.join(self.run_dir, "out-1")
+        os.makedirs(out)
+        for name in ("passed.webm", "failed.webm", "other.webm"):
+            with open(os.path.join(out, name), "wb") as fh:
+                fh.write(b"webm")
+        results = [
+            {"criterion": "AC1", "status": "flaky", "viewport": "desktop", "video": os.path.join(out, "passed.webm"), "failed_video": os.path.join(out, "failed.webm")},
+            {"criterion": "AC2", "status": "passed", "viewport": "desktop", "video": os.path.join(out, "other.webm")},
+        ]
+        with open(os.path.join(self.run_dir, "results-head.json"), "w") as fh:
+            json.dump(results, fh)
+
+    def upload(self):
+        sent = []
+
+        def fake_http(method, url, token, data=None, headers=None, timeout=300):
+            if method == "GET":
+                return 200, {"id": 7}
+            name = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["name"][0]
+            sent.append(name)
+            return 201, {"url": f"https://github.com/user-attachments/assets/{name}"}
+
+        args = {"run_id": "run1", "repository": "ONE-F-M/x", "pr_number": 5, "token": "ghs_abc"}
+        with patch.object(srv, "SPECS_DIR", self.specs), patch.object(srv, "_http", side_effect=fake_http):
+            return srv.upload_videos("x", args), sent
+
+    def test_a_flaky_criterion_uploads_both_videos_and_marks_the_failed_try(self):
+        answer, sent = self.upload()
+        self.assertEqual(answer["status"], "videos_uploaded")
+        self.assertEqual(sorted(sent), ["AC1-failed-try.webm", "AC1.webm", "AC2.webm"])
+        failed = [u for u in answer["uploads"] if u.get("attempt") == "failed"]
+        self.assertEqual([(u["criterion"], u["url"].rsplit("/", 1)[1]) for u in failed], [("AC1", "AC1-failed-try.webm")])
+        self.assertNotIn("check", failed[0])
+        passed = [u for u in answer["uploads"] if "attempt" not in u]
+        self.assertEqual(sorted(u["criterion"] for u in passed), ["AC1", "AC2"])
+        self.assertTrue(all("check" in u for u in passed))
+
+    def test_a_run_without_a_flaky_spec_uploads_one_video_per_criterion_as_before(self):
+        path = os.path.join(self.run_dir, "results-head.json")
+        with open(path) as fh:
+            results = json.load(fh)
+        results[0].update(status="passed", failed_video=None)
+        with open(path, "w") as fh:
+            json.dump(results, fh)
+        answer, sent = self.upload()
+        self.assertEqual(sorted(sent), ["AC1.webm", "AC2.webm"])
+        self.assertTrue(all("attempt" not in u for u in answer["uploads"]))
+
+    def test_the_failed_try_video_is_deleted_with_the_others(self):
+        answer, _sent = self.upload()
+        self.assertEqual(answer["deleted"], 3)
 
 
 _TEMPLATE = "## Describe your changes\n\n<!-- say what -->\n\n## Checklist\n\n- [ ] Tests added\n"

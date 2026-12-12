@@ -154,9 +154,9 @@ class TestWhichSpecsRunOnTheBase(unittest.TestCase):
         self.head(("ac1.spec.js", "AC1 a @changed-behavior", "passed"), ("ac1.spec.js", "AC1 a @changed-behavior", "failed"))
         self.assertEqual(srv._specs_worth_running_on_base(self.tmp), (["ac1.spec.js"], []))
 
-    def test_a_flaky_spec_counts_as_passed(self):
+    def test_a_flaky_spec_is_not_run_on_the_base(self):
         self.head(("ac1.spec.js", "AC1 a @changed-behavior", "flaky"))
-        self.assertEqual(srv._specs_worth_running_on_base(self.tmp), (["ac1.spec.js"], []))
+        self.assertEqual(srv._specs_worth_running_on_base(self.tmp), ([], ["ac1.spec.js"]))
 
     def test_when_nothing_passed_nothing_is_run(self):
         self.head(("ac2.spec.js", "AC2 b @changed-behavior", "failed"))
