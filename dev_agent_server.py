@@ -1540,6 +1540,7 @@ def _parse_report(report):
                     "status": "could_not_test" if missing else status,
                     "failing_assertion": _with_browser_notes(failing, notes) if failing else None,
                     "duration_ms": int(sum(r.get("duration", 0) for r in runs)), "video": video,
+                    **({"failed_video": bad_video} if status == "flaky" and bad_video else {}),
                     **({"reason": missing} if missing else {}),
                 })
         for child in suite.get("suites", []):
@@ -1820,7 +1821,7 @@ def _specs_worth_running_on_base(run_dir):
     tagged = [r for r in head if isinstance(r, dict) and "@changed-behavior" in (r.get("title") or "") and r.get("file")]
     if not tagged:
         return None, []
-    passed = sorted({r["file"] for r in tagged if r.get("status") in ("passed", "flaky")})
+    passed = sorted({r["file"] for r in tagged if r.get("status") == "passed"})
     return passed, sorted({r["file"] for r in tagged} - set(passed))
 
 
@@ -2052,6 +2053,23 @@ def _videos_by_criterion(run_dir, with_api_only=False):
     return chosen
 
 
+def _failed_try_videos(run_dir):
+    """criterion -> the video of the try that failed, for a spec that failed once and passed on the rerun."""
+    try:
+        with open(os.path.join(run_dir, "results-head.json")) as fh:
+            results = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    skipped = _api_only_criteria(run_dir)
+    chosen = {}
+    for entry in sorted(results, key=lambda r: r.get("viewport") != "desktop"):
+        video = entry.get("failed_video")
+        key = entry.get("criterion") or entry.get("file")
+        if entry.get("status") == "flaky" and key and key.upper() not in skipped and video and os.path.isfile(video) and os.path.getsize(video) > 0:
+            chosen.setdefault(key, video)
+    return chosen
+
+
 def _checks(run_dir, videos):
     """criterion -> how it was checked, for the PR comment: kind "ui" with each assertion's text and t_start in the video, or kind "api"
     (no video) for a criterion checked only through the API."""
@@ -2088,8 +2106,9 @@ def _comment_with_gh(repo, pr_number, body, videos, token):
 
 
 def upload_videos(target_app, args):
-    """Upload one video per criterion to the PR's repository and return the user-attachments URLs. Deletes the local videos
-    only when every upload worked; a failed upload is reported for its criterion and never counted as a success."""
+    """Upload one video per criterion to the PR's repository, plus the failed try's video of a flaky one (attempt "failed"), and
+    return the user-attachments URLs. Deletes the local videos only when every upload worked; a failed upload is reported for its
+    criterion and never counted as a success."""
     run_id, repo, number, token = args.get("run_id"), args.get("repository"), args.get("pr_number"), args.get("token")
     error = _check_run_id(run_id) or _check_pr_number(number) or _check_app(target_app)
     if not error and (not isinstance(repo, str) or not _REPO.match(repo) or repo.split("/")[0] != UPLOAD_ORG):
@@ -2108,24 +2127,26 @@ def upload_videos(target_app, args):
     if not videos:
         return _failed("no_videos", "there are no videos for this run: call run_specs first, and check the specs recorded video")
     checks = _checks(run_dir, videos)  # read before the videos (and their assertions.json) are deleted
-    body = args.get("comment_body") if isinstance(args.get("comment_body"), str) and args.get("comment_body").strip() else _DEFAULT_COMMENT
+    failed_tries = _failed_try_videos(run_dir)
+    to_send = [(criterion, path, "") for criterion, path in videos.items()] + [(criterion, path, "failed") for criterion, path in failed_tries.items()]
+    body =args.get("comment_body") if isinstance(args.get("comment_body"), str) and args.get("comment_body").strip() else _DEFAULT_COMMENT
 
     status, repository = _http("GET", f"{GITHUB_API}/repos/{repo}", token, timeout=60)
     unreadable = None
     if status == 200 and repository.get("id"):
         uploads, errors, refused = [], [], False
-        for criterion, path in videos.items():
+        for criterion, path, attempt in to_send:
             size = os.path.getsize(path)
             if size > VIDEO_MAX_BYTES:
                 errors.append({"criterion": criterion, "error": f"video is {size // (1024 * 1024)} MB, over the 100 MB limit"})
                 continue
-            query = urllib.parse.urlencode({"name": re.sub(r"[^A-Za-z0-9_.-]", "-", str(criterion)) + ".webm", "content_type": "video/webm",
+            query = urllib.parse.urlencode({"name": re.sub(r"[^A-Za-z0-9_.-]", "-", str(criterion)) + ("-failed-try" if attempt else "") + ".webm", "content_type": "video/webm",
                                             "repository_id": repository["id"]})
             with open(path, "rb") as fh:
                 code, answer = _http("POST", f"{UPLOAD_HOST}/user-attachments/assets?{query}", token, data=fh,
                                      headers={"Content-Type": "application/octet-stream", "Content-Length": str(size)})
             if code in (200, 201) and _asset_url(answer):
-                uploads.append({"criterion": criterion, "url": _asset_url(answer), "check": checks[criterion]})
+                uploads.append({"criterion": criterion, "url": _asset_url(answer), **({"attempt": attempt} if attempt else {"check": checks[criterion]})})
             elif code in _REFUSED:
                 refused = True
                 break
@@ -2136,12 +2157,12 @@ def upload_videos(target_app, args):
                 errors.append({"criterion": criterion, "error": f"upload failed ({code}): {str(answer.get('message'))[:200]}".replace(token, "***")})
         if not (refused or unreadable):
             if errors:
-                return _failed("upload", f"{len(errors)} of {len(videos)} videos did not upload", uploads=uploads, errors=errors, path="upload_endpoint")
+                return _failed("upload", f"{len(errors)} of {len(to_send)} videos did not upload", uploads=uploads, errors=errors, path="upload_endpoint")
             return {"status": "videos_uploaded", "run_id": run_id, "path": "upload_endpoint", "uploads": uploads, "checks": checks, "deleted": _delete_videos(run_dir)}
     elif status not in _REFUSED:
         return _failed("repository", f"could not look up {repo} on GitHub ({status})", detail=str(repository.get("message"))[:200].replace(token, "***"))
 
-    posted = _comment_with_gh(repo, number, body, list(videos.values()), token)  # the endpoint refused the token
+    posted = _comment_with_gh(repo, number, body, [path for _criterion, path, _attempt in to_send], token)  # the endpoint refused the token
     if posted.returncode != 0:
         return _failed("fallback", "the upload endpoint refused the token and gh could not post the comment", path="gh_pr_comment",
                        detail=_tail(posted, token))
